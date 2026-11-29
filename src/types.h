@@ -151,19 +151,43 @@ constexpr Value VALUE_MATE             = 32000;
 constexpr Value VALUE_MATE_IN_MAX_PLY  = VALUE_MATE - MAX_PLY;
 constexpr Value VALUE_MATED_IN_MAX_PLY = -VALUE_MATE_IN_MAX_PLY;
 
+// Tablebase score band (docs 19.19). Independent of the mate band: TB wins are
+// stronger than any NNUE score but weaker than a mate, and decay by ply so a
+// shorter mate always outranks a deeper proven win.
+constexpr Value VALUE_TB                 = VALUE_MATE_IN_MAX_PLY - 1;
+constexpr Value VALUE_TB_WIN_IN_MAX_PLY  = VALUE_TB - MAX_PLY;
+constexpr Value VALUE_TB_LOSS_IN_MAX_PLY = -VALUE_TB_WIN_IN_MAX_PLY;
+
 constexpr bool is_valid(Value value) { return value != VALUE_NONE; }
 
+// is_win/is_loss include the TB band, like Stockfish (whose is_win is
+// >= VALUE_TB_WIN_IN_MAX_PLY). This protects TB scores from being treated as
+// ordinary NNUE scores (e.g. fail-high averaging, ProbCut, qsearch pruning).
+// Score::Score() still distinguishes TB from mate by checking is_tb_win/loss
+// FIRST (docs 19.19): TB displays as capped cp, mate as "mate N".
 constexpr bool is_win(Value value) {
     assert(is_valid(value));
-    return value >= VALUE_MATE_IN_MAX_PLY;
+    return value >= VALUE_TB_WIN_IN_MAX_PLY;
 }
 
 constexpr bool is_loss(Value value) {
     assert(is_valid(value));
-    return value <= VALUE_MATED_IN_MAX_PLY;
+    return value <= VALUE_TB_LOSS_IN_MAX_PLY;
 }
 
 constexpr bool is_decisive(Value value) { return is_win(value) || is_loss(value); }
+
+// True for scores in the TB band only (not mates). Used by Score to display a
+// TB proof as a capped cp score instead of a mate distance.
+constexpr bool is_tb_win(Value value) {
+    assert(is_valid(value));
+    return value >= VALUE_TB_WIN_IN_MAX_PLY && value <= VALUE_TB;
+}
+
+constexpr bool is_tb_loss(Value value) {
+    assert(is_valid(value));
+    return value <= VALUE_TB_LOSS_IN_MAX_PLY && value >= -VALUE_TB;
+}
 
 constexpr Value mate_in(int ply) { return VALUE_MATE - ply; }
 

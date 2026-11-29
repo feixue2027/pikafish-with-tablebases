@@ -83,6 +83,11 @@ class OptionsMap {
 
     void setoption(std::istringstream&);
 
+    // Same validation as setoption but WITHOUT firing the on_change callback.
+    // Used by the config file loader to batch several dependent options (e.g.
+    // Cyclone EGTB Path/Type/Verify) and reconfigure once at the end.
+    void set_silent(const std::string& name, const std::string& value);
+
     const Option& operator[](const std::string&) const;
 
     void add(const std::string&, const Option& option);

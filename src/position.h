@@ -52,7 +52,14 @@ struct StateInfo {
     Value majorMaterial[COLOR_NB];
     i16   check10[COLOR_NB];
     int   rule60;
-    u16   repWindow;
+    int   pliesFromNull;
+
+    // P3 (docs 19.24): packed material key for the Cyclone EGTB fast-reject
+    // path. 64-bit layout: 4 bits per piece type per side (red advisor..pawn
+    // in bits 0..23, black advisor..pawn in bits 24..47; bits 48+ unused).
+    // Maintained incrementally: inherited on do_move, one nibble decremented
+    // on capture, restored automatically on undo via the copied StateInfo.
+    uint64_t cycloneMaterialKey;
 
     // Not copied when making a move (will be recomputed anyhow)
     Key                           key;
@@ -146,15 +153,20 @@ class Position {
     Key defender_piece_key() const;
     Key non_pawn_key(Color c) const;
 
+    // P3 (docs 19.24): packed material key for the Cyclone EGTB fast-reject
+    // path. Cheap: reads st->cycloneMaterialKey, no scan, no allocation.
+    uint64_t cyclone_material_key() const { return st->cycloneMaterialKey; }
+
     // Other properties of the position
     Color side_to_move() const;
     int   game_ply() const;
     bool  rule_judge(Value& result, int ply = 0);
+    bool  repeats_forbidden_cycle();
     int   rule60_count() const;
     u16   chased(Color c);
     Value major_material(Color c) const;
     Value major_material() const;
-    int   rep_window() const;
+    int   plies_from_null() const;
 
     // Position consistency check, for debugging
     bool                            pos_is_ok() const;
@@ -180,6 +192,8 @@ class Position {
     Piece do_move(Move m, int& id);
     void  undo_move(Move m, Piece captured, int id = 0);
     Value detect_chases(int d, int ply = 0);
+    Value repetition_result(int distance, int ply, bool checkUs, bool checkThem);
+    int   reversible_history_length() const;
     bool  chase_legal(Move m) const;
     template<bool AfterMove = false>
     Key adjust_key60(Key k) const;
@@ -307,7 +321,7 @@ inline Key Position::non_pawn_key(Color c) const { return st->nonPawnKey[c] ^ si
 
 inline Value Position::major_material(Color c) const { return st->majorMaterial[c]; }
 
-inline int Position::rep_window() const { return st->repWindow; }
+inline int Position::plies_from_null() const { return st->pliesFromNull; }
 
 inline Value Position::major_material() const {
     return major_material(WHITE) + major_material(BLACK);

@@ -59,6 +59,19 @@ void OptionsMap::setoption(std::istringstream& is) {
         sync_cout << "No such option: " << name << sync_endl;
 }
 
+void OptionsMap::set_silent(const std::string& name, const std::string& value) {
+    auto it = options_map.find(name);
+    if (it == options_map.end())
+        return;
+
+    // Temporarily detach the callback so operator= only validates and stores
+    // the value; restore it afterwards.
+    auto saved       = std::move(it->second.on_change);
+    it->second.on_change = nullptr;
+    it->second       = value;
+    it->second.on_change = std::move(saved);
+}
+
 const Option& OptionsMap::operator[](const std::string& name) const {
     auto it = options_map.find(name);
     assert(it != options_map.end());
@@ -69,12 +82,11 @@ const Option& OptionsMap::operator[](const std::string& name) const {
 void OptionsMap::add(const std::string& name, const Option& option) {
     if (!options_map.count(name))
     {
-        static usize insert_order = 0;
-
+        const usize insertOrder = options_map.size();
         options_map[name] = option;
 
         options_map[name].parent = this;
-        options_map[name].idx    = insert_order++;
+        options_map[name].idx    = insertOrder;
     }
     else
     {
@@ -111,11 +123,10 @@ Option::Option(int v, int minv, int maxv, OnChange f) :
 }
 
 Option::Option(const char* v, const char* cur, OnChange f) :
+    defaultValue(std::string(cur) + " var " + v),
+    currentValue(cur),
     type("combo"),
-    on_change(std::move(f)) {
-    defaultValue = v;
-    currentValue = cur;
-}
+    on_change(std::move(f)) {}
 
 Option::operator int() const {
     assert(type == "check" || type == "spin");
@@ -123,7 +134,7 @@ Option::operator int() const {
 }
 
 Option::operator std::string() const {
-    assert(type == "string");
+    assert(type == "string" || type == "combo");
     return currentValue;
 }
 
@@ -159,16 +170,17 @@ Option& Option::operator=(const std::string& v) {
 
     if (type == "combo")
     {
-        OptionsMap         comboMap;  // To have case insensitive compare
-        std::string        token;
-        std::istringstream ss(defaultValue);
-        while (ss >> token)
-            comboMap.add(token, Option());
-        if (!comboMap.count(v) || v == "var")
+        std::istringstream choices(defaultValue);
+        std::string        choice;
+        CaseInsensitiveLess less;
+        while (choices >> choice)
+            if (choice != "var" && !less(choice, v) && !less(v, choice))
+                break;
+        if (!choices)
             return *this;
+        currentValue = choice;
     }
-
-    if (type == "string")
+    else if (type == "string")
         currentValue = v == "<empty>" ? "" : v;
     else if (type != "button")
         currentValue = v;

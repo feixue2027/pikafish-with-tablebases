@@ -141,6 +141,8 @@ class ThreadPool {
     Search::SearchManager* main_manager();
     Thread*                main_thread() const { return threads.front().get(); }
     u64                    nodes_searched() const;
+    u64                    tb_hits() const;
+    CycloneEgtb::ThreadProbeStats cyclone_stats() const;
     Thread*                get_best_thread() const;
     void                   start_searching();
     void                   wait_for_search_finished() const;

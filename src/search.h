@@ -31,6 +31,7 @@
 #include <vector>
 #include <cstring>
 
+#include "cyclone_egtb.h"
 #include "history.h"
 #include "misc.h"
 #include "nnue/nnue_accumulator.h"
@@ -160,7 +161,23 @@ struct RootMove {
     bool        inexactUpper     = false;  // one-sided bound here. See also `enum Bound` in types.h
     bool        previousScoreExact = false;
     int         selDepth           = 0;
+    Depth       pvSearchDepth      = 0;  // Iteration that produced this PV, for WDL display only.
     RootPVMoves pv, previousPV;
+
+    // WDL root metadata (docs 19.14/19.24 P1). Set by the engine before the
+    // search when the root probe ran; consumed by the CompleteOnly ranking
+    // hook. `tbRank` is ONLY valid when the root coverage is Complete (or the
+    // move is a SafePartial proven Win): 2 = Win, 1 = Draw, 0 = Loss, -1 = no
+    // rank. It never mixes with ordinary centipawn scores.
+    int     wdlOutcome   = -2;     // 1 win, 0 draw, -1 loss, -2 miss (root view)
+    bool    entersTable  = false;  // root miss, this move enters a known table
+    bool    wdlCapture   = false;  // move captures a piece
+    // Root WDL class rank when root ranking is active (complete coverage or
+    // in-table blunder filter): 2 = Win/top-tier, 1 = Draw, 0 = Loss, -1 = unranked.
+    int     tbRank       = -1;
+    // Iterations this outcome stayed unchanged (kept for stats only).
+    int     wdlStable    = 0;
+    int     wdlPrevOutcome = 0;
 };
 
 using RootMoves = std::vector<RootMove>;
@@ -184,6 +201,47 @@ struct LimitsType {
     int                      movestogo, depth, mate, perft, infinite;
     u64                      nodes;
     bool                     ponderMode;
+
+    // WDL configuration, frozen once per go() (docs 19.24 P0).
+    // Defaults are ALL OFF: the engine must explicitly fill this struct on
+    // every go(), otherwise no WDL feature runs. This removes the previous
+    // config leak where Guidance=false still left wdlProbeDepth=6 active.
+    struct WdlSearchConfig
+    {
+        bool     rootProbe        = false;  // root-node WDL coverage & ranking
+        bool     internalProbe    = false;  // alpha-beta internal node probing
+        int      internalMode     = 1;      // 0 = Off, 1 = SoftEval, 2 = Cutoff, 3 = ExactOutcome
+        int      evalBonus        = 220;    // SoftEval WDL Win/Loss bonus (internal Value)
+        int      probeDepth       = 6;      // remaining-depth gate for internal probing
+        int      minPly           = 1;      // minimum ply gate (1 for SoftEval/ExactOutcome, 2 for Cutoff)
+        int      maxPieces        = 16;     // piece-count gate
+        // Root probe coverage. True only when EVERY legal root move in the
+        // actual candidate set is a reliable Hit.
+        bool     coverageComplete = false;
+        // True when root tbRank carries valid game-theoretic ordering:
+        //   - coverageComplete (every candidate hit), OR
+        //   - rootResolved is Win/Draw and at least one certified blunder can be
+        //     demoted below top-tier moves.
+        bool     rankingActive    = false;
+        bool     debugStats       = false;  // emit per-search cyclone_wdl summary
+        uint32_t probeBudget      = 50000;
+        std::optional<CycloneEgtb::WDL> rootOutcome;      // direct hit on the unrestricted root
+        std::optional<CycloneEgtb::WDL> distanceOutcome;  // applies to every retained candidate
+        std::optional<Score::Mate>     dtmMate;          // signed plies for the distance result
+        u64      rootTbHits       = 0;      // root table hits contributed to UCI tbhits
+
+        // Binary-Move root metadata populated once by Engine::go() and matched
+        // directly in ThreadPool::start_thinking() without string conversions.
+        struct RootMoveTbMeta {
+            Move move        = Move::none();
+            int  outcome     = -2;     // 1 win, 0 draw, -1 loss, -2 miss (root view)
+            bool entersTable = false;
+            int  tbRank      = -1;     // 2=Win, 1=Draw, 0=Loss, -1=unranked
+        };
+        std::vector<RootMoveTbMeta> rootMoveMeta;
+    };
+
+    WdlSearchConfig wdl;
 };
 
 
@@ -194,18 +252,25 @@ struct SharedState {
                 ThreadPool&                                              threadPool,
                 TranspositionTable&                                      transpositionTable,
                 std::map<NumaIndex, SharedHistories>&                    sharedHists,
-                const LazyNumaReplicatedSystemWide<Eval::NNUE::Network>& net) :
+                const LazyNumaReplicatedSystemWide<Eval::NNUE::Network>& net,
+                const CycloneEgtb::Manager&                              cycloneMgr) :
         options(optionsMap),
         threads(threadPool),
         tt(transpositionTable),
         sharedHistories(sharedHists),
-        network(net) {}
+        network(net),
+        cyclone(cycloneMgr) {}
 
     const OptionsMap&                                        options;
     ThreadPool&                                              threads;
     TranspositionTable&                                      tt;
     std::map<NumaIndex, SharedHistories>&                    sharedHistories;
     const LazyNumaReplicatedSystemWide<Eval::NNUE::Network>& network;
+
+    // Read-only Cyclone EGTB manager, shared with every search worker so the
+    // search can probe WDL tables internally (docs 19.19). The Engine keeps the
+    // Manager alive for longer than the ThreadPool (see Engine member order).
+    const CycloneEgtb::Manager& cyclone;
 };
 
 class Worker;
@@ -310,8 +375,8 @@ class Worker {
    private:
     bool iterative_deepening();
 
-    void
-    do_move(Position& pos, const Move move, const bool givesCheck, const bool capture, Stack& ss);
+    void do_move(
+      Position& pos, const Move move, const bool givesCheck, const bool capture, Stack* const ss);
     void do_null_move(Position& pos, Stack* const ss);
     void undo_move(Position& pos, const Move move);
     void undo_null_move(Position& pos);
@@ -341,7 +406,7 @@ class Worker {
     LimitsType limits;
 
     usize              pvIdx, pvLast;
-    RelaxedAtomic<u64> nodes, bestMoveChanges;
+    RelaxedAtomic<u64> nodes, tbHits, bestMoveChanges;
     int                selDepth, nmpMinPly;
 
     Position  rootPos;
@@ -361,6 +426,14 @@ class Worker {
     ThreadPool&                                              threads;
     TranspositionTable&                                      tt;
     const LazyNumaReplicatedSystemWide<Eval::NNUE::Network>& network;
+
+    const CycloneEgtb::Manager& cyclone;
+
+    // P2: per-search probe session (docs 19.24). Created at the top of each
+    // Worker::search() when internal probing is enabled; pins the Catalog
+    // snapshot and carries the deterministic probe budget. Never null while
+    // internal probing is active for this search.
+    std::unique_ptr<CycloneEgtb::Manager::SearchProbeSession> cycloneSession;
 
     // Used by NNUE
     Eval::NNUE::AccumulatorStack  accumulatorStack;

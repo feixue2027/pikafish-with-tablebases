@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <initializer_list>
+#include <fstream>
 #include <iterator>
 #include <optional>
 #include <sstream>
@@ -92,6 +93,8 @@ void UCIEngine::loop() {
     set_console_utf8();
     std::string token, cmd;
 
+    load_config_file();
+
     for (int i = 1; i < cli.argc; ++i)
         cmd += std::string(cli.argv[i]) + " ";
 
@@ -136,6 +139,14 @@ void UCIEngine::loop() {
         }
         else if (token == "position")
             position(is);
+        else if (token == "fen")
+        {
+            // SharkChess sends a bare "fen <position>" command while using UCI.
+            std::string fenArgs;
+            std::getline(is, fenArgs);
+            std::istringstream positionArgs("fen" + fenArgs);
+            position(positionArgs);
+        }
         else if (token == "ucinewgame")
             engine.search_clear();
         else if (token == "isready")
@@ -155,6 +166,10 @@ void UCIEngine::loop() {
             sync_cout << engine.visualize() << sync_endl;
         else if (token == "eval")
             engine.trace_eval();
+        else if (token == "egtbprobe")
+            engine.trace_egtb();
+        else if (token == "wait")
+            engine.wait_for_search_finished();
         else if (token == "compiler")
             sync_cout << compiler_info() << sync_endl;
         else if (token == "export_net")
@@ -484,6 +499,96 @@ void UCIEngine::setoption(std::istringstream& is) {
     apply_idle([&] { engine.get_options().setoption(is); });
 }
 
+// Applies persistent UCI option values from "pikafish.ini" placed next to the
+// executable. Format: one "option name = value" pair per line; '#' or ';'
+// starts a comment; blank lines are ignored. Values may contain spaces.
+// Each applied pair goes through the normal setoption path, so on_change
+// callbacks (e.g. Cyclone EGTB reconfigure) fire exactly as if the GUI had
+// sent it. GUI setoption commands issued later take precedence over this file.
+void UCIEngine::load_config_file() {
+    namespace fs = std::filesystem;
+
+    const fs::path ini =
+      CommandLine::get_binary_directory(path_from_utf8(cli.argv[0])) / "pikafish.ini";
+    std::ifstream f(ini);
+    if (!f.is_open())
+        return;  // no config file: silently keep engine defaults
+
+    auto trim = [](std::string s) {
+        const std::string ws = " \t\r\n";
+        const auto        b  = s.find_first_not_of(ws);
+        if (b == std::string::npos)
+            return std::string();
+        const auto e  = s.find_last_not_of(ws);
+        return s.substr(b, e - b + 1);
+    };
+
+    int applied = 0, skipped = 0;
+    bool touchedEgtb = false;
+    std::string line;
+    bool firstLine = true;
+    while (std::getline(f, line))
+    {
+        if (firstLine && line.compare(0, 3, "\xEF\xBB\xBF") == 0)
+            line.erase(0, 3);
+        firstLine = false;
+        line = trim(std::move(line));
+        if (line.empty() || line[0] == '#' || line[0] == ';')
+            continue;
+
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos)
+        {
+            ++skipped;
+            continue;
+        }
+        const std::string name  = trim(line.substr(0, eq));
+        const std::string value = trim(line.substr(eq + 1));
+
+        if (name.empty() || !engine.get_options().count(name))
+        {
+            ++skipped;
+            continue;
+        }
+
+        // Options that trigger a full Cyclone catalog rebuild (Path / Type /
+        // Verify Checksum) are applied silently and reconfigured ONCE at the
+        // end, otherwise each line would rescan + reload every table (3x
+        // duplicate "N table(s) loaded" output).
+        const CaseInsensitiveLess less;
+        const auto option_is = [&](const char* expected) {
+            return !less(name, expected) && !less(expected, name);
+        };
+        const bool isEgtbReconfig = option_is("Cyclone WDL Path")
+                               || option_is("Cyclone Distance Path")
+                               || option_is("Cyclone Distance Type")
+                               || option_is("Cyclone EGTB Verify Checksum");
+        if (isEgtbReconfig)
+        {
+            engine.get_options().set_silent(name, value);
+            touchedEgtb = true;
+            ++applied;
+            continue;
+        }
+
+        // Other options fire their on_change callback as usual.
+        std::istringstream ss("name " + name + " value " + value);
+        setoption(ss);  // validates range/combo and fires on_change
+        ++applied;
+    }
+
+    // Rebuild the Cyclone catalog exactly once with the final values.
+    if (touchedEgtb)
+        engine.refresh_cyclone_egtb();
+
+    // Note: sync_cout/sync_endl must stay inside ONE expression (the lock
+    // acquired by IO_LOCK is released by IO_UNLOCK in sync_endl).
+    sync_cout << "info string loaded " << applied << " option(s) from "
+              << ini.string()
+              << (skipped ? " (" + std::to_string(skipped) + " skipped)" : "")
+              << sync_endl;
+}
+
 u64 UCIEngine::perft(const Search::LimitsType& limits) {
     auto result = engine.perft(engine.fen(), limits.perft);
     if (auto err = std::get_if<PositionSetError>(&result))
@@ -590,6 +695,12 @@ std::string UCIEngine::wdl(Value v, const Position& pos) {
     ss << wdl_w << " " << wdl_d << " " << wdl_l;
 
     return ss.str();
+}
+
+std::string_view UCIEngine::wdl(CycloneEgtb::WDL outcome) {
+    return outcome == CycloneEgtb::WDL::Win  ? "1000 0 0"
+         : outcome == CycloneEgtb::WDL::Loss ? "0 0 1000"
+                                             : "0 1000 0";
 }
 
 std::string UCIEngine::square(Square s) {

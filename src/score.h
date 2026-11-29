@@ -40,6 +40,7 @@ class Score {
 
     Score() = default;
     Score(Value v, const Position& pos);
+    explicit Score(Mate mate) : score(mate) {}
 
     template<typename T>
     bool is() const {

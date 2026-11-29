@@ -49,6 +49,7 @@ class UCIEngine {
     static std::string square(Square s);
     static std::string move(Move m);
     static std::string wdl(Value v, const Position& pos);
+    static std::string_view wdl(CycloneEgtb::WDL outcome);
     static std::string to_lower(std::string str);
     static Move        to_move(const Position& pos, std::string str);
 
@@ -69,6 +70,7 @@ class UCIEngine {
     void position(std::istringstream& is);
     void setoption(std::istringstream& is);
     void apply_idle(const std::function<void()>& mutate);
+    void load_config_file();  // apply "pikafish.ini" next to the executable
     u64  perft(const Search::LimitsType&);
 
     static void on_update_no_moves(const Engine::InfoShort& info);

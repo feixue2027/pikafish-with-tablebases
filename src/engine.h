@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "misc.h"
+#include "cyclone_egtb.h"
 #include "history.h"
 #include "nnue/network.h"
 #include "nnue/nnue_misc.h"
@@ -101,6 +102,7 @@ class Engine {
     // utility functions
 
     void trace_eval() const;
+    void trace_egtb();
 
     const OptionsMap& get_options() const;
     OptionsMap&       get_options();
@@ -116,7 +118,14 @@ class Engine {
     std::string                          thread_allocation_information_as_string() const;
     std::string                          thread_binding_information_as_string() const;
 
+    // Public wrapper for the config file loader: rebuilds the Cyclone catalog
+    // exactly once after several options were applied silently.
+    std::optional<std::string> refresh_cyclone_egtb();
+
    private:
+    // Re-scan tablebase paths and rebuild the Cyclone catalog.
+    std::optional<std::string> reconfigure_cyclone_egtb();
+
     const std::filesystem::path binaryDirectory;
 
     NumaReplicationContext numaContext;
@@ -124,6 +133,10 @@ class Engine {
     Position pos;
 
     OptionsMap                                        options;
+    // CycloneEgtb::Manager must be declared BEFORE ThreadPool: search workers
+    // hold a reference to it (via SharedState), so it must outlive the pool on
+    // destruction (reverse member order -> manager destroyed after threads).
+    CycloneEgtb::Manager                              cycloneEgtb;
     ThreadPool                                        threads;
     TranspositionTable                                tt;
     Eval::NNUE::EvalFile                              networkFile;

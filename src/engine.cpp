@@ -40,6 +40,7 @@
 #include "types.h"
 #include "uci.h"
 #include "ucioption.h"
+#include "cyclone_egtb.h"
 
 namespace Stockfish {
 
@@ -106,6 +107,41 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
 
     options.add("UCI_ShowWDL", Option(false));
 
+    // Cyclone native tablebase options. Directory paths use ';' as separator.
+    options.add("Cyclone WDL Path",
+                Option("", [this](const Option&) {
+                    return reconfigure_cyclone_egtb();
+                }));
+    options.add("Cyclone Distance Path",
+                Option("", [this](const Option&) {
+                    return reconfigure_cyclone_egtb();
+                }));
+    options.add("Cyclone Distance Type",
+                Option("Off var DTC var DTM", "Off", [this](const Option&) {
+                    return reconfigure_cyclone_egtb();
+                }));
+    options.add("Cyclone EGTB Pieces", Option(16, 3, 16));
+    options.add("Cyclone EGTB Cache", Option(256, 1, 65536, [this](const Option& o) {
+                    cycloneEgtb.set_cache_budget(size_t(int(o)) * 1024 * 1024);
+                    return std::nullopt;
+                }));
+    options.add("Cyclone EGTB Verify Checksum",
+                Option(false, [this](const Option&) {
+                    return reconfigure_cyclone_egtb();
+                }));
+    options.add("Cyclone EGTB Fast Move", Option(false));
+    options.add("Cyclone EGTB Fast PV Plies", Option(0, 0, 100));
+
+    // WDL search guidance:
+    //   Root probing : automatic when the WDL catalog and piece count allow it
+    //   Internal Mode: Off | SoftEval (default) | Cutoff | ExactOutcome
+    options.add("Cyclone WDL Internal Mode",
+                Option("Off var SoftEval var Cutoff var ExactOutcome", "SoftEval"));
+    options.add("Cyclone WDL Eval Bonus", Option(220, 0, 1000));
+    options.add("Cyclone WDL Probe Depth", Option(6, 0, 32));
+    options.add("Cyclone WDL Probe Budget", Option(50000, 1000, 2000000));
+    options.add("Cyclone WDL Debug Stats", Option(false));
+
     options.add(  //
       "EvalFile", Option(EvalFileDefaultName, [this](const Option& o) {
           load_network(path_from_utf8(std::string(o)));
@@ -117,6 +153,52 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
     resize_threads();
 }
 
+std::optional<std::string> Engine::reconfigure_cyclone_egtb() {
+    CycloneEgtb::Config config;
+
+    const auto split_paths = [](const std::string& raw) {
+        std::vector<std::filesystem::path> paths;
+        size_t start = 0;
+        while (start <= raw.size()) {
+            const size_t sep = raw.find(';', start);
+            const std::string part =
+              raw.substr(start, sep == std::string::npos ? std::string::npos : sep - start);
+            if (!part.empty())
+              paths.push_back(path_from_utf8(part));
+            if (sep == std::string::npos)
+                break;
+            start = sep + 1;
+        }
+        return paths;
+    };
+
+    config.wdlPaths      = split_paths(std::string(options["Cyclone WDL Path"]));
+    config.distancePaths = split_paths(std::string(options["Cyclone Distance Path"]));
+
+    const std::string distanceType = std::string(options["Cyclone Distance Type"]);
+    config.distanceKind = distanceType == "DTC" ? CycloneEgtb::DistanceKind::DTC
+                        : distanceType == "DTM" ? CycloneEgtb::DistanceKind::DTM
+                                                : CycloneEgtb::DistanceKind::None;
+    config.mode = config.distanceKind == CycloneEgtb::DistanceKind::DTM ? CycloneEgtb::Mode::DTM
+                : config.distanceKind == CycloneEgtb::DistanceKind::DTC ? CycloneEgtb::Mode::DTC
+                                                                        : CycloneEgtb::Mode::WDL;
+    // A distance path with Distance Type=Off is intentionally ignored.
+    if (config.distanceKind == CycloneEgtb::DistanceKind::None)
+        config.distancePaths.clear();
+    config.maxPieces      = int(options["Cyclone EGTB Pieces"]);
+    config.cacheBytes     = size_t(int(options["Cyclone EGTB Cache"])) * 1024 * 1024;
+    config.verifyChecksum = bool(options["Cyclone EGTB Verify Checksum"]);
+
+    const auto report = cycloneEgtb.configure(config);
+    if (!report.message.empty())
+        std::fprintf(stderr, "[cegtb] %s\n", report.message.c_str());
+    return report.message;
+}
+
+std::optional<std::string> Engine::refresh_cyclone_egtb() {
+    return reconfigure_cyclone_egtb();
+}
+
 std::variant<u64, PositionSetError> Engine::perft(const std::string& fen, Depth depth) {
     verify_network();
 
@@ -126,6 +208,316 @@ std::variant<u64, PositionSetError> Engine::perft(const std::string& fen, Depth 
 void Engine::go(Search::LimitsType& limits) {
     assert(limits.perft == 0);
     verify_network();
+
+    // Tolerate GUIs (e.g. SharkChess) that issue a new `go` while a previous
+    // search (infinite/ponder) is still running WITHOUT sending `stop` first:
+    // stop and wait for the old search to finish BEFORE running root probes or
+    // printing info strings so outputs never interleave.
+    threads.stop = true;
+    wait_for_search_finished();
+
+    const bool anyCyclonePath = !std::string(options["Cyclone WDL Path"]).empty()
+                             || !std::string(options["Cyclone Distance Path"]).empty();
+    const int  maxPieces      = int(options["Cyclone EGTB Pieces"]);
+    const int  rootPieces     = popcount(pos.pieces());
+
+    if (anyCyclonePath)
+    {
+        const bool wdlLoaded      = cycloneEgtb.is_wdl_loaded();
+        const bool distanceLoaded = cycloneEgtb.is_distance_loaded();
+
+        const int internalMode =
+          options["Cyclone WDL Internal Mode"] == "Off"            ? int(CycloneEgtb::InternalMode::Off)
+          : options["Cyclone WDL Internal Mode"] == "Cutoff"       ? int(CycloneEgtb::InternalMode::Cutoff)
+          : options["Cyclone WDL Internal Mode"] == "ExactOutcome" ? int(CycloneEgtb::InternalMode::ExactOutcome)
+                                                                   : int(CycloneEgtb::InternalMode::SoftEval);
+
+        // A root capture can reduce piece count by 1, so allow root probing
+        // up to maxPieces + 1.
+        const bool rootOn = wdlLoaded && rootPieces <= maxPieces + 1;
+
+        const std::string distanceType = std::string(options["Cyclone Distance Type"]);
+        const CycloneEgtb::DistanceKind distanceKind =
+          distanceType == "DTC" ? CycloneEgtb::DistanceKind::DTC
+          : distanceType == "DTM" ? CycloneEgtb::DistanceKind::DTM
+                                  : CycloneEgtb::DistanceKind::None;
+        const bool distanceOn = distanceLoaded
+                             && distanceKind != CycloneEgtb::DistanceKind::None
+                             && rootPieces <= maxPieces + 1;
+
+        // Internal probing is frozen unconditionally based on the options and
+        // loaded catalog, NOT gated by rootPieces <= maxPieces: a multi-piece
+        // root can reach covered endgames after captures inside the search tree.
+        const bool internalOn = wdlLoaded && internalMode != int(CycloneEgtb::InternalMode::Off);
+
+        limits.wdl.rootProbe        = rootOn;
+        limits.wdl.internalProbe    = internalOn;
+        limits.wdl.internalMode     = internalMode;
+        // Convert UCI centipawns to Pikafish internal endgame Value units (~3.5x).
+        limits.wdl.evalBonus        = int(options["Cyclone WDL Eval Bonus"]) * 350 / 100;
+        limits.wdl.probeDepth       = int(options["Cyclone WDL Probe Depth"]);
+        // SoftEval and ExactOutcome probe from ply 1 so 1-ply and multi-ply
+        // capture entries use one unified rule; conservative Cutoff keeps ply >= 2.
+        limits.wdl.minPly           = (internalMode == int(CycloneEgtb::InternalMode::Cutoff)) ? 2 : 1;
+        limits.wdl.maxPieces        = maxPieces;
+        limits.wdl.probeBudget      = uint32_t(int(options["Cyclone WDL Probe Budget"]));
+        limits.wdl.debugStats       = bool(options["Cyclone WDL Debug Stats"]);
+        limits.wdl.rootOutcome.reset();
+        limits.wdl.distanceOutcome.reset();
+        limits.wdl.dtmMate.reset();
+        limits.wdl.coverageComplete = false;
+        limits.wdl.rankingActive    = false;
+        limits.wdl.rootTbHits       = 0;
+        limits.wdl.rootMoveMeta.clear();
+
+        std::optional<CycloneEgtb::RootPartialResult> wdlPartial;
+        if (rootOn)
+        {
+            const CycloneEgtb::RootPartialResult partial =
+              cycloneEgtb.probe_root_partial(pos, limits.searchmoves);
+            wdlPartial = partial;
+
+            if (partial.rootResolved)
+            {
+                ++limits.wdl.rootTbHits;
+                if (limits.searchmoves.empty())
+                    limits.wdl.rootOutcome = partial.root.wdl;
+            }
+
+            // Partial-order game-theoretic root ranking:
+            //   1. Complete coverage (fullCov): exact WDL tiers Win(2) > Draw(1) > Loss(0).
+            //   2. Partial coverage when root itself IS in the table (rootResolved):
+            //      - If root == Win: moves proven to drop to Draw(1) or Loss(0) are
+            //        certified blunders and demoted below Win/Miss(2). Win and
+            //        capture-Miss share tier 2 so a faster sub-table capture is
+            //        never suppressed by an in-table shuffle.
+            //      - If root == Draw: moves proven to drop to Loss(0) are certified
+            //        suicide blunders and demoted below Draw/Miss(1).
+            //   3. Partial coverage when root is OUTSIDE the table (!rootResolved):
+            //      leave root unranked and let internal SoftEval/ExactOutcome judge
+            //      1-ply and multi-ply capture entries uniformly.
+            bool anyTopTier = false;
+            bool anyDemoted = false;
+            const bool fullCov = (partial.coverage == CycloneEgtb::Coverage::Complete);
+            const bool rootIsWin =
+              partial.rootResolved && partial.root.wdl == CycloneEgtb::WDL::Win;
+            const bool rootIsDraw =
+              partial.rootResolved && partial.root.wdl == CycloneEgtb::WDL::Draw;
+
+            for (const auto& mi : partial.moves)
+            {
+                const bool isWin = (mi.outcome == CycloneEgtb::ProbeState::Win);
+                if (rootIsWin)
+                {
+                    if (isWin || mi.outcome == CycloneEgtb::ProbeState::Miss)
+                        anyTopTier = true;
+                    else
+                        anyDemoted = true;
+                }
+                else if (rootIsDraw)
+                {
+                    if (mi.outcome != CycloneEgtb::ProbeState::Loss)
+                        anyTopTier = true;
+                    else
+                        anyDemoted = true;
+                }
+            }
+
+            const bool rootBlunderFilter =
+              !fullCov && (rootIsWin || rootIsDraw) && anyTopTier && anyDemoted;
+
+            limits.wdl.coverageComplete = fullCov;
+            limits.wdl.rankingActive    = fullCov || rootBlunderFilter;
+
+            limits.wdl.rootMoveMeta.reserve(partial.moves.size());
+            for (const auto& mi : partial.moves)
+            {
+                if (mi.outcome != CycloneEgtb::ProbeState::Miss)
+                    ++limits.wdl.rootTbHits;
+
+                const bool isWin = (mi.outcome == CycloneEgtb::ProbeState::Win);
+                int        rank  = -1;
+                if (fullCov)
+                {
+                    rank = isWin                                        ? 2
+                         : mi.outcome == CycloneEgtb::ProbeState::Draw ? 1
+                         : mi.outcome == CycloneEgtb::ProbeState::Loss ? 0
+                                                                       : -1;
+                }
+                else if (rootBlunderFilter)
+                {
+                    if (rootIsWin)
+                    {
+                        // Win and capture-Miss share tier 2; Draw(1) and Loss(0)
+                        // are certified blunders that throw away the win.
+                        rank = (isWin || mi.outcome == CycloneEgtb::ProbeState::Miss) ? 2
+                             : mi.outcome == CycloneEgtb::ProbeState::Draw            ? 1
+                                                                                      : 0;
+                    }
+                    else
+                    {
+                        // rootIsDraw: Draw and Miss share tier 1; Loss(0) is a
+                        // certified blunder that throws away the draw.
+                        rank = isWin                                        ? 2
+                             : mi.outcome == CycloneEgtb::ProbeState::Loss ? 0
+                                                                           : 1;
+                    }
+                }
+
+                Search::LimitsType::WdlSearchConfig::RootMoveTbMeta meta;
+                meta.move        = mi.moveBin;
+                meta.outcome     = int(mi.outcome);
+                meta.entersTable = mi.entersTable;
+                meta.tbRank      = rank;
+                limits.wdl.rootMoveMeta.push_back(meta);
+            }
+
+            // When root candidates are fully covered, root tbRank already
+            // decides every move's exact class; disable internal probing for
+            // this search so the same fact is not injected twice (plan 9.5).
+            if (limits.wdl.coverageComplete)
+                limits.wdl.internalProbe = false;
+
+            const char* rootWdl = partial.rootResolved
+                                    ? (partial.root.wdl == CycloneEgtb::WDL::Win    ? "win"
+                                       : partial.root.wdl == CycloneEgtb::WDL::Loss ? "loss"
+                                                                                    : "draw")
+                                    : "miss";
+            const char* cov = partial.coverage == CycloneEgtb::Coverage::Complete
+                                ? "complete"
+                                : partial.coverage == CycloneEgtb::Coverage::Partial
+                                    ? "partial"
+                                    : "none";
+            std::ostringstream info;
+            info << "info string Cyclone EGTB WDL root " << rootWdl << " coverage " << cov;
+            sync_cout << info.str() << sync_endl;
+        }
+
+        // Distance is a root-only refinement. When WDL has complete coverage,
+        // query DTC/DTM only for the WDL-optimal class. Otherwise a complete
+        // distance result may independently serve as the fallback authority.
+        if (distanceOn)
+        {
+            std::vector<std::string> distanceMoves = limits.searchmoves;
+            bool                     wdlComplete   = false;
+            int                      wdlBestClass  = -2;
+            if (wdlPartial && wdlPartial->coverage == CycloneEgtb::Coverage::Complete)
+            {
+                wdlComplete = true;
+                for (const auto& mi : wdlPartial->moves)
+                    wdlBestClass = std::max(wdlBestClass, int(mi.outcome));
+                distanceMoves.clear();
+                for (const auto& mi : wdlPartial->moves)
+                    if (int(mi.outcome) == wdlBestClass)
+                        distanceMoves.push_back(mi.move);
+            }
+
+            auto distanceResult =
+              cycloneEgtb.probe_root_distance(pos, distanceMoves, distanceKind);
+            bool conflict = false;
+            if (distanceResult && wdlComplete
+                && int(distanceResult->value.wdl) != wdlBestClass)
+                conflict = true;
+
+            if (distanceResult && !conflict)
+            {
+                limits.wdl.rootTbHits += distanceResult->bestMoves.size();
+                const int   wdlInt = int(distanceResult->value.wdl);
+                const char* wdl    = wdlInt > 0 ? "win" : wdlInt < 0 ? "loss" : "draw";
+                // The stored child code starts at 1 for a terminal position.
+                // Removing that offset and counting the root move cancel out.
+                if (distanceKind == CycloneEgtb::DistanceKind::DTM && wdlInt
+                    && distanceResult->value.distance)
+                    limits.wdl.dtmMate = Score::Mate{wdlInt * int(distanceResult->value.distance)};
+                std::ostringstream info;
+                info << "info string Cyclone EGTB " << distanceType << " " << wdl
+                     << " distance " << distanceResult->value.distance << " moves";
+                for (const auto& move : distanceResult->bestMoves)
+                    info << " " << move;
+                sync_cout << info.str() << sync_endl;
+
+                // Protect against blind Draw tie-breaking: when the outcome is
+                // Draw and multiple drawing moves exist, distance is 0 for all
+                // of them; only short-circuit when there is a single best move
+                // or a decisive Win/Loss distance winner.
+                const bool decisiveOrUnique =
+                  distanceResult->value.wdl != CycloneEgtb::WDL::Draw
+                  || distanceResult->bestMoves.size() == 1;
+
+                const bool fastMove = bool(options["Cyclone EGTB Fast Move"])
+                                   && decisiveOrUnique
+                                   && int(options["MultiPV"]) == 1
+                                   && !limits.ponderMode && !limits.infinite
+                                   && !limits.perft;
+                if (fastMove)
+                {
+                    const std::string best = distanceResult->bestMoves.front();
+                    const int fastPvPlies = int(options["Cyclone EGTB Fast PV Plies"]);
+                    std::string ponder;
+                    std::string pv = best;
+                    usize pvLength = 1;
+                    if (fastPvPlies > 0)
+                    {
+                        const auto pvLine = cycloneEgtb.probe_pv_wdl(pos, fastPvPlies, best);
+                        if (pvLine.size() > 1)
+                            ponder = pvLine[1];
+                        for (usize i = 1; i < pvLine.size(); ++i)
+                            pv += " " + pvLine[i];
+                        pvLength = std::max(pvLength, pvLine.size());
+                    }
+                    if (updateContext.onStart)
+                        updateContext.onStart();
+                    if (updateContext.onUpdateFull)
+                    {
+                        InfoFull tbInfo{};
+                        tbInfo.depth    = 1;
+                        tbInfo.selDepth = int(pvLength);
+                        tbInfo.multiPV  = 1;
+                        tbInfo.score    = limits.wdl.dtmMate ? Score{*limits.wdl.dtmMate}
+                                                            : Score{wdlInt * VALUE_TB, pos};
+                        tbInfo.wdl      = UCIEngine::wdl(distanceResult->value.wdl);
+                        tbInfo.tbHits   = limits.wdl.rootTbHits;
+                        tbInfo.pv       = pv;
+                        updateContext.onUpdateFull(tbInfo);
+                    }
+                    if (updateContext.onBestmove)
+                        updateContext.onBestmove(best, ponder);
+                    else if (!ponder.empty())
+                        sync_cout << "bestmove " << best << " ponder " << ponder << sync_endl;
+                    else
+                        sync_cout << "bestmove " << best << sync_endl;
+                    return;
+                }
+
+                // Exact complete distance ranking is safe even when the fast
+                // short-circuit is disabled: search only the tablebase-best
+                // moves and let normal search produce the PV/timing output.
+                limits.searchmoves = distanceResult->bestMoves;
+                limits.wdl.distanceOutcome = distanceResult->value.wdl;
+            }
+            else if (conflict)
+                sync_cout << "info string Cyclone EGTB distance/WDL conflict; "
+                             "distance ranking disabled" << sync_endl;
+            else if (limits.searchmoves.empty() && pos.rule60_count() <= 80
+                     && (!limits.wdl.rootOutcome || distanceKind == CycloneEgtb::DistanceKind::DTM))
+            {
+                Value ruleResult;
+                if (!pos.rule_judge(ruleResult))
+                    if (const auto direct = cycloneEgtb.probe_distance(pos, distanceKind))
+                    {
+                        if (!limits.wdl.rootOutcome || *limits.wdl.rootOutcome == direct->wdl)
+                        {
+                            limits.wdl.rootOutcome = direct->wdl;
+                            ++limits.wdl.rootTbHits;
+                            if (distanceKind == CycloneEgtb::DistanceKind::DTM
+                                && direct->wdl != CycloneEgtb::WDL::Draw && direct->distance > 1)
+                                limits.wdl.dtmMate =
+                                  Score::Mate{int(direct->wdl) * (int(direct->distance) - 1)};
+                        }
+                    }
+            }
+        }
+    }
 
     threads.start_thinking(pos, limits);
 }
@@ -207,7 +599,8 @@ bool Engine::set_numa_config_from_option(const std::string& o) {
 
 void Engine::resize_threads() {
     threads.wait_for_search_finished();
-    threads.set(numaContext.get_numa_config(), {options, threads, tt, sharedHists, network},
+    threads.set(numaContext.get_numa_config(),
+                {options, threads, tt, sharedHists, network, cycloneEgtb},
                 updateContext);
 
     // Reallocate the hash with the new threadpool size
@@ -279,6 +672,53 @@ void Engine::trace_eval() const {
     verify_network();
 
     sync_cout << "\n" << Eval::trace(*p, *network) << sync_endl;
+}
+
+void Engine::trace_egtb() {
+    auto wdl_str = [](CycloneEgtb::WDL w) {
+        return w == CycloneEgtb::WDL::Win ? "Win" : w == CycloneEgtb::WDL::Loss ? "Loss" : "Draw";
+    };
+
+    std::ostringstream out;
+    out << "FEN: " << pos.fen() << "\n";
+    if (auto wdl = cycloneEgtb.probe_wdl(pos))
+        out << "Direct WDL: " << wdl_str(wdl->wdl) << "\n";
+    else
+        out << "Direct WDL: MISS (not found)\n";
+
+    const std::string distanceType = std::string(options["Cyclone Distance Type"]);
+    const CycloneEgtb::DistanceKind dkind =
+      distanceType == "DTC" ? CycloneEgtb::DistanceKind::DTC
+      : distanceType == "DTM" ? CycloneEgtb::DistanceKind::DTM
+                              : CycloneEgtb::DistanceKind::None;
+    if (dkind != CycloneEgtb::DistanceKind::None)
+    {
+        if (auto dist = cycloneEgtb.probe_distance(pos, dkind))
+            out << "Direct " << distanceType << ": " << wdl_str(dist->wdl)
+                << " loop=" << dist->ruleLoop << " distance=" << dist->distance << "\n";
+        else
+            out << "Direct " << distanceType << ": MISS (not found)\n";
+    }
+
+    if (cycloneEgtb.is_wdl_loaded())
+    {
+        const auto partial = cycloneEgtb.probe_root_partial(pos, {});
+        const char* cov = partial.coverage == CycloneEgtb::Coverage::Complete ? "complete"
+                        : partial.coverage == CycloneEgtb::Coverage::Partial  ? "partial"
+                                                                              : "none";
+        int wins = 0, draws = 0, losses = 0, misses = 0;
+        for (const auto& mi : partial.moves)
+        {
+            if (mi.outcome == CycloneEgtb::ProbeState::Win) ++wins;
+            else if (mi.outcome == CycloneEgtb::ProbeState::Draw) ++draws;
+            else if (mi.outcome == CycloneEgtb::ProbeState::Loss) ++losses;
+            else ++misses;
+        }
+        out << "Root WDL coverage: " << cov
+            << " (win=" << wins << " draw=" << draws
+            << " loss=" << losses << " miss=" << misses << ")";
+    }
+    sync_cout << out.str() << sync_endl;
 }
 
 const OptionsMap& Engine::get_options() const { return options; }

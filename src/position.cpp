@@ -358,6 +358,10 @@ void Position::set_state() const {
     st->move       = Move::none();
 
     set_extra_bitboards();
+    // P3 (docs 19.24): packed Cyclone material key, recomputed here from the
+    // full board. Layout: red advisor..pawn at bits 0..23, black at 24..47
+    // (4 bits each). KING is excluded (fixed 1/1).
+    st->cycloneMaterialKey = 0;
 
     for (Bitboard b = pieces(); b;)
     {
@@ -379,6 +383,16 @@ void Position::set_state() const {
                 if (pt != ROOK)
                     st->minorPieceKey ^= Zobrist::psq[pc][s];
             }
+        }
+
+        // Incremental Cyclone material key (P3).
+        if (pt != KING)
+        {
+            const int typeIdx = pt == ADVISOR ? 0 : pt == BISHOP ? 1
+                               : pt == KNIGHT   ? 2 : pt == ROOK   ? 3
+                               : pt == CANNON   ? 4 : 5;  // PAWN
+            const int shift    = (color_of(pc) == WHITE ? 0 : 24) + 4 * typeIdx;
+            st->cycloneMaterialKey += uint64_t(1) << shift;
         }
     }
 
@@ -601,8 +615,7 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
         else
             ++st->rule60;
     }
-    // States further back may have been overwritten by a deeper search
-    st->repWindow = std::min(st->repWindow + 1, MAX_HIST - MAX_PLY - 10 - 1);
+    ++st->pliesFromNull;
 
     auto& dts = dirties.dirtyThreats;
     auto& dp  = dirties.dirtyPiece;
@@ -643,6 +656,15 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
             }
         }
 
+        // P3 (docs 19.24): decrement the captured side's material nibble.
+        // (memcpy already inherited the parent key; capture removes one piece.)
+        const PieceType cpt = type_of(captured);
+        const int typeIdx = cpt == ADVISOR ? 0 : cpt == BISHOP ? 1
+                          : cpt == KNIGHT  ? 2 : cpt == ROOK  ? 3
+                          : cpt == CANNON  ? 4 : 5;  // PAWN
+        const int shift = (color_of(captured) == WHITE ? 0 : 24) + 4 * typeIdx;
+        st->cycloneMaterialKey -= uint64_t(1) << shift;
+
         dp.remove_pc = captured;
         dp.remove_sq = capsq;
 
@@ -650,7 +672,7 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
         k ^= Zobrist::psq[captured][capsq];
 
         // Reset rule 60 counter
-        st->check10[WHITE] = st->check10[BLACK] = st->rule60 = st->repWindow = 0;
+        st->check10[WHITE] = st->check10[BLACK] = st->rule60 = 0;
     }
     else
         dp.remove_sq = SQ_NONE;
@@ -944,7 +966,7 @@ void Position::do_null_move() {
 
     st->key ^= Zobrist::side;
 
-    st->repWindow = 0;
+    st->pliesFromNull = 0;
 
     st->capturedPiece = NO_PIECE;
 
@@ -1279,21 +1301,71 @@ Value Position::detect_chases(int d, int ply) {
 }
 
 
-// Tests whether the position may end the game by rule 60, insufficient material, draw repetition,
-// perpetual check repetition or perpetual chase repetition that allows a player to claim a game result.
-bool Position::rule_judge(Value& result, int ply) {
+int Position::reversible_history_length() const {
+    // Restore rule 60 by adding back the checks. States further back may have
+    // been overwritten by a deeper search.
+    return std::min(
+      {st->rule60 + std::max(0, st->check10[WHITE] - 10) + std::max(0, st->check10[BLACK] - 10),
+       st->pliesFromNull, MAX_HIST - MAX_PLY - 10 - 1});
+}
+
+Value Position::repetition_result(int distance, int ply, bool checkUs, bool checkThem) {
+    if (checkUs || checkThem)
+        return !checkUs ? mate_in(ply) : !checkThem ? mated_in(ply) : VALUE_DRAW;
+
+    // Chase detection rolls back the board, so restore it before returning.
+    std::byte saved[offsetof(Position, filter)];
+    std::memcpy(saved, static_cast<const void*>(this), sizeof(saved));
+    const Value result = detect_chases(distance, ply);
+    std::memcpy(static_cast<void*>(this), saved, sizeof(saved));
+    st = &stateInfos[stateIdx];
+    return result;
+}
+
+// Detect a repeated cycle the last mover would lose if the cycle continued.
+bool Position::repeats_forbidden_cycle() {
+    if (!filter[st->key])
+        return false;
+
+    const int end = reversible_history_length();
+    if (end < 4)
+        return false;
 
     const auto previous = [this](int d) -> const StateInfo& {
         return stateInfos[(stateIdx - d) & (MAX_HIST - 1)];
     };
+    bool checkThem = st->checkersBB && previous(2).checkersBB;
+    bool checkUs   = previous(1).checkersBB && previous(3).checkersBB;
+    for (int i = 4; i <= end; i += 2)
+    {
+        const auto& earlier = previous(i);
+        checkThem &= bool(earlier.checkersBB);
+        if (earlier.key == st->key && earlier.piecePlacement == st->piecePlacement
+            && repetition_result(i, 0, checkUs, checkThem) == mate_in(0))
+            return true;
 
-    if (st->repWindow >= 4 && filter[st->key] >= 1)
+        if (i + 1 <= end)
+            checkUs &= bool(previous(i + 1).checkersBB);
+    }
+    return false;
+}
+
+// Tests whether the position may end the game by rule 60, insufficient material, draw repetition,
+// perpetual check repetition or perpetual chase repetition that allows a player to claim a game result.
+bool Position::rule_judge(Value& result, int ply) {
+    const auto previous = [this](int d) -> const StateInfo& {
+        return stateInfos[(stateIdx - d) & (MAX_HIST - 1)];
+    };
+
+    const int end = reversible_history_length();
+
+    if (end >= 4 && filter[st->key] >= 1)
     {
         int  cnt       = 0;
         bool checkThem = st->checkersBB && previous(2).checkersBB;
         bool checkUs   = previous(1).checkersBB && previous(3).checkersBB;
 
-        for (int i = 4; i <= st->repWindow; i += 2)
+        for (int i = 4; i <= end; i += 2)
         {
             const StateInfo* stp = &previous(i);
             checkThem &= bool(stp->checkersBB);
@@ -1303,21 +1375,7 @@ bool Position::rule_judge(Value& result, int ply) {
             if (stp->key == st->key && stp->piecePlacement == st->piecePlacement
                 && (++cnt == 2 || ply > i))
             {
-                if (!checkThem && !checkUs)
-                {
-                    // Save the board which is going to be rolled back, so we don't need to do those moves again
-                    std::byte saved[offsetof(Position, filter)];
-                    std::memcpy(saved, (const void*) this, sizeof(saved));
-
-                    // Chasing detection
-                    result = detect_chases(i, ply);
-
-                    std::memcpy((void*) this, saved, sizeof(saved));
-                    st = &stateInfos[stateIdx];
-                }
-                else
-                    // Checking detection
-                    result = !checkUs ? mate_in(ply) : !checkThem ? mated_in(ply) : VALUE_DRAW;
+                result = repetition_result(i, ply, checkUs, checkThem);
 
                 // 3 folds and 2 fold draws can be judged immediately
                 if (result == VALUE_DRAW || cnt == 2)
@@ -1342,7 +1400,7 @@ bool Position::rule_judge(Value& result, int ply) {
                 }
             }
 
-            if (i + 1 <= st->repWindow)
+            if (i + 1 <= end)
                 checkUs &= bool(previous(i + 1).checkersBB);
         }
     }

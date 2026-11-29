@@ -18,6 +18,7 @@
 
 #include "score.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstdlib>
 #include <cmath>
@@ -29,7 +30,14 @@ namespace Stockfish {
 Score::Score(Value v, const Position& pos) {
     assert(-VALUE_INFINITE < v && v < VALUE_INFINITE);
 
-    if (!is_decisive(v))
+    if (is_tb_win(v) || is_tb_loss(v))
+    {
+        // Tablebase proof: report as a capped cp score (docs 19.19), NOT as a
+        // mate distance (a WDL value carries no mate length).
+        const Value capped = v > 0 ? std::min(v, Value(20000)) : std::max(v, Value(-20000));
+        score = InternalUnits{UCIEngine::to_cp(capped, pos)};
+    }
+    else if (!is_decisive(v))
         score = InternalUnits{UCIEngine::to_cp(v, pos)};
     else
     {

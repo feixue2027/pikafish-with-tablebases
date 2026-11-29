@@ -297,23 +297,47 @@ void ThreadPool::start_thinking(Position& pos, Search::LimitsType limits) {
 
     Search::RootMoves rootMoves;
 
+    const auto apply_wdl_meta = [&](Search::RootMove& rm, Move m) {
+        if (!limits.wdl.rootProbe)
+            return;
+        for (const auto& meta : limits.wdl.rootMoveMeta)
+        {
+            if (meta.move == m)
+            {
+                rm.wdlOutcome  = meta.outcome;
+                rm.entersTable = meta.entersTable;
+                rm.wdlCapture  = pos.capture(m);
+                rm.tbRank      = meta.tbRank;
+                break;
+            }
+        }
+    };
+
     for (const auto& uciMove : limits.searchmoves)
     {
         auto move = UCIEngine::to_move(pos, uciMove);
 
         if (move != Move::none())
+        {
             rootMoves.emplace_back(move);
+            apply_wdl_meta(rootMoves.back(), move);
+        }
     }
 
     if (rootMoves.empty())
+    {
         for (const auto& m : MoveList<ALL>(pos))
+        {
             rootMoves.emplace_back(m);
+            apply_wdl_meta(rootMoves.back(), m);
+        }
+    }
 
     for (auto&& th : threads)
     {
         th->run_custom_job([&]() {
             th->worker->limits = limits;
-            th->worker->nodes = th->worker->bestMoveChanges = 0;
+            th->worker->nodes = th->worker->tbHits = th->worker->bestMoveChanges = 0;
             th->worker->nmpMinPly                           = 0;
             th->worker->rootDepth                           = 0;
             th->worker->rootMoves                           = rootMoves;
@@ -330,21 +354,51 @@ void ThreadPool::start_thinking(Position& pos, Search::LimitsType limits) {
 
 Thread* ThreadPool::get_best_thread() const {
 
-    Thread* bestThread = threads.front().get();
-    Value   minScore   = VALUE_INFINITE;
+    Thread*     bestThread = threads.front().get();
+    Value       minScore   = VALUE_INFINITE;
+    const auto& wdl        = bestThread->worker->limits.wdl;
+    int         bestRank   = -1;
+
+    if (wdl.rootProbe && wdl.rankingActive)
+        for (const auto& th : threads)
+        {
+            const auto& rm = th->worker->rootMoves[0];
+            if (rm.score != -VALUE_INFINITE)
+                bestRank = std::max(bestRank, rm.tbRank);
+        }
+
+    const auto eligible = [bestRank](const Thread& th) {
+        const auto& worker = *th.worker;
+        return bestRank < 0
+            || (worker.rootMoves[0].tbRank == bestRank
+                && worker.rootMoves[0].score != -VALUE_INFINITE);
+    };
+
+    if (bestRank >= 0)
+        for (const auto& th : threads)
+            if (eligible(*th))
+            {
+                bestThread = th.get();
+                break;
+            }
 
     std::unordered_map<Move, i64, Move::MoveHash> votes(
       2 * std::min(size(), bestThread->worker->rootMoves.size()));
 
     for (auto&& th : threads)
-        minScore = std::min(minScore, th->worker->rootMoves[0].score);
+        if (eligible(*th))
+            minScore = std::min(minScore, th->worker->rootMoves[0].score);
 
-    // Vote according to score, and select the best thread
+    // WDL category takes precedence when proven; vote by score within that category.
     for (auto&& th : threads)
-        votes[th->worker->rootMoves[0].pv[0]] += th->worker->rootMoves[0].score - minScore + 14;
+        if (eligible(*th))
+            votes[th->worker->rootMoves[0].pv[0]] += th->worker->rootMoves[0].score - minScore + 14;
 
     for (auto&& th : threads)
     {
+        if (!eligible(*th))
+            continue;
+
         const auto& bestThreadMove = bestThread->worker->rootMoves[0];
         const auto& newThreadMove  = th->worker->rootMoves[0];
 
@@ -433,6 +487,16 @@ usize ThreadPool::numa_nodes() const {
 void ThreadPool::ensure_network_replicated() {
     for (auto&& th : threads)
         th->ensure_network_replicated();
+}
+
+u64 ThreadPool::tb_hits() const { return accumulate(&Search::Worker::tbHits); }
+
+CycloneEgtb::ThreadProbeStats ThreadPool::cyclone_stats() const {
+    CycloneEgtb::ThreadProbeStats total;
+    for (auto&& th : threads)
+        if (th->worker && th->worker->cycloneSession)
+            total.add(th->worker->cycloneSession->stats());
+    return total;
 }
 
 }  // namespace Stockfish

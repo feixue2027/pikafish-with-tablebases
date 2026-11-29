@@ -48,7 +48,7 @@ namespace Stockfish {
 
 inline int lmr_divisor(int depth) {
     int d = std::min(depth, 16);
-    return 3000 + 7 * (d - 9) * (d - 8);
+    return 3000 + 7 * (d - 8) * (d - 8);
 }
 
 using namespace Search;
@@ -80,24 +80,32 @@ const std::array<int, MAX_PLY + 10> reductions = [] {
 int correction_value(const Worker& w, const Position& pos, const Stack* const ss) {
     const auto  m      = (ss - 1)->currentMove;
     const auto& shared = w.sharedHistory;
-    const int   pcv    = shared.pawn_correction_entry(pos).pawn[bool(pos.pieces(ROOK))];
+    const int   pcv    = shared.pawn_correction_entry(pos).pawn;
     const int   micv   = shared.minor_piece_correction_entry(pos).minor;
     const int   wnpcv  = shared.nonpawn_correction_entry<WHITE>(pos).nonPawnWhite;
     const int   bnpcv  = shared.nonpawn_correction_entry<BLACK>(pos).nonPawnBlack;
     const int   cntcv =
       m.is_ok()
-        ? 8006 * (*(ss - 2)->continuationCorrectionHistory)[pos.piece_on(m.to_sq())][m.to_sq()]
-            + 8006 * (*(ss - 4)->continuationCorrectionHistory)[pos.piece_on(m.to_sq())][m.to_sq()]
+        ? 8006
+              * ((*(ss - 2)->continuationCorrectionHistory)[pos.piece_on(m.to_sq())][m.to_sq()]
+                 + (*(ss - 4)->continuationCorrectionHistory)[pos.piece_on(m.to_sq())][m.to_sq()])
             + 6403 * (*(ss - 6)->continuationCorrectionHistory)[pos.piece_on(m.to_sq())][m.to_sq()]
         : 90287;
 
     return 4136 * pcv + 3448 * micv + 7512 * (wnpcv + bnpcv) + cntcv;
 }
 
+// Tie-break score within the same proven WDL category: use the engine's own
+// search evaluation (averageScore) without artificial capture bonuses, so
+// fast high-eval wins are preferred over low-eval 200-move theoretical wins.
+Value wdl_tiebreak_score(const RootMove& rm) noexcept {
+    return rm.averageScore;
+}
+
 // Add correctionHistory value to raw staticEval and guarantee evaluation
-// does not hit the mate range.
+// does not hit the tablebase/mate range.
 Value to_corrected_static_eval(const Value v, const int cv) {
-    return std::clamp(v + cv / 131072, VALUE_MATED_IN_MAX_PLY + 1, VALUE_MATE_IN_MAX_PLY - 1);
+    return std::clamp(v + cv / 131072, VALUE_TB_LOSS_IN_MAX_PLY + 1, VALUE_TB_WIN_IN_MAX_PLY - 1);
 }
 
 void update_correction_history(const Position& pos,
@@ -109,7 +117,7 @@ void update_correction_history(const Position& pos,
     constexpr int nonPawnWeight = 125;
     auto&         shared        = workerThread.sharedHistory;
 
-    shared.pawn_correction_entry(pos).pawn[bool(pos.pieces(ROOK))] << bonus;
+    shared.pawn_correction_entry(pos).pawn << bonus;
     shared.minor_piece_correction_entry(pos).minor << bonus * 146 / 128;
     shared.nonpawn_correction_entry<WHITE>(pos).nonPawnWhite << bonus * nonPawnWeight / 128;
     shared.nonpawn_correction_entry<BLACK>(pos).nonPawnBlack << bonus * nonPawnWeight / 128;
@@ -146,7 +154,7 @@ void update_all_stats(const Position& pos,
 bool is_shuffling(Move move, Stack* const ss, const Position& pos) {
     if (pos.capture(move) || pos.rule60_count() < 10)
         return false;
-    if (pos.rep_window() < 6 || ss->ply < 20)
+    if (pos.plies_from_null() < 6 || ss->ply < 20)
         return false;
     return move.from_sq() == (ss - 2)->currentMove.to_sq()
         && (ss - 2)->currentMove.from_sq() == (ss - 4)->currentMove.to_sq();
@@ -172,6 +180,7 @@ Search::Worker::Worker(SharedState&                   sharedState,
     threads(sharedState.threads),
     tt(sharedState.tt),
     network(sharedState.network),
+    cyclone(sharedState.cyclone),
     refreshTable(network[token]) {
     clear();
 }
@@ -184,6 +193,15 @@ void Search::Worker::ensure_network_replicated() {
 void Search::Worker::start_searching() {
 
     accumulatorStack.reset();
+
+    // P2 (docs 19.24): create the per-search probe session once. It pins the
+    // catalog snapshot and the deterministic probe budget; the per-node hot
+    // path in search() uses this session instead of re-loading the atomic
+    // shared_ptr on every node.
+    if (limits.wdl.internalProbe)
+        cycloneSession = cyclone.begin_search(limits.wdl.probeBudget);
+    else
+        cycloneSession.reset();
 
     // Non-main threads go directly to iterative_deepening()
     if (!is_mainthread())
@@ -223,6 +241,63 @@ void Search::Worker::start_searching() {
     // Wait until all threads have finished
     threads.wait_for_search_finished();
 
+    // A stopped worker may have searched a ranked root move without reaching
+    // the end-of-iteration ranking hook. Restore the best proven class before
+    // the final cross-thread vote.
+    if (limits.wdl.rootProbe && limits.wdl.rankingActive)
+        for (auto&& th : threads)
+        {
+            auto& worker = *th->worker;
+            auto& moves  = worker.rootMoves;
+            auto  best   = moves.end();
+            for (auto it = moves.begin(); it != moves.end(); ++it)
+                if (it->tbRank >= 0 && it->score != -VALUE_INFINITE
+                    && it->averageScore != -VALUE_INFINITE
+                    && (best == moves.end() || it->tbRank > best->tbRank
+                        || (it->tbRank == best->tbRank
+                            && wdl_tiebreak_score(*it) > wdl_tiebreak_score(*best))))
+                    best = it;
+
+            if (best != moves.end() && best != moves.begin() && best->tbRank > 0)
+            {
+                if (&worker == this)
+                    uciPvSent = false;
+                std::rotate(moves.begin(), best, best + 1);
+            }
+        }
+
+    if (limits.wdl.debugStats)
+    {
+        const auto st = threads.cyclone_stats();
+        const char* imode = !limits.wdl.internalProbe
+                            || limits.wdl.internalMode == int(CycloneEgtb::InternalMode::Off)
+                              ? "off"
+                          : limits.wdl.internalMode == int(CycloneEgtb::InternalMode::SoftEval)
+                              ? "soft"
+                          : limits.wdl.internalMode == int(CycloneEgtb::InternalMode::ExactOutcome)
+                              ? "exact"
+                              : "cutoff";
+        const char* rcov  = !limits.wdl.rootProbe      ? "off"
+                          : limits.wdl.coverageComplete ? "complete"
+                          : limits.wdl.rankingActive    ? "partial_ranked"
+                                                        : "partial";
+        sync_cout << "info string cyclone_wdl root=" << rcov
+                  << " internal=" << imode
+                  << " probes=" << st.attempts
+                  << " hits=" << st.hits
+                  << " materialMiss=" << st.materialMiss
+                  << " ruleRejected=" << st.ruleRejected
+                  << " locateErr=" << st.locateError
+                  << " posHash=" << st.posHashHits
+                  << " l1=" << st.l1Hits
+                  << " l2=" << st.l2Hits
+                  << " decompress=" << st.decompressions
+                  << " decompBytes=" << st.decompressedBytes
+                  << " cutoff=" << st.cutoffHits
+                  << " budgetRejected=" << st.budgetRejected
+                  << sync_endl;
+    }
+
     // When playing in 'nodes as time' mode, subtract the searched nodes from
     // the available ones before exiting.
     if (limits.npmsec)
@@ -234,6 +309,7 @@ void Search::Worker::start_searching() {
     if (!limits.depth)
         bestThread = threads.get_best_thread()->worker.get();
 
+    // Proven WDL ranks precede ordinary scores in the final thread vote.
     main_manager()->bestPreviousScore        = bestThread->rootMoves[0].score;
     main_manager()->bestPreviousAverageScore = bestThread->rootMoves[0].averageScore;
 
@@ -530,9 +606,35 @@ bool Search::Worker::iterative_deepening() {
         }
 
         // Have we found a "mate in x" after a completed iteration?
-        if (limits.mate && !threads.stop && is_decisive(rootMoves[0].score)
+        // TB scores are proven wins but carry no mate distance, so they never
+        // satisfy a "mate in N" request.
+        if (limits.mate && !threads.stop && is_win(rootMoves[0].score)
+            && !is_tb_win(rootMoves[0].score)
             && VALUE_MATE - std::abs(rootMoves[0].score) <= 2 * limits.mate)
             threads.stop = true;
+
+        // WDL root ranking: active when root coverage is complete (Win > Draw > Loss)
+        // or when root is in-table Win/Draw and certified blunders can be demoted.
+        // Never mixes WDL with centipawns and never deletes moves.
+        if (limits.wdl.rootProbe && limits.wdl.rankingActive && !threads.stop)
+        {
+            const RootMove* bestRanked = nullptr;
+            for (const auto& rm : rootMoves)
+            {
+                if (rm.tbRank < 0 || rm.averageScore == -VALUE_INFINITE)
+                    continue;
+                if (!bestRanked
+                    || rm.tbRank > bestRanked->tbRank
+                    || (rm.tbRank == bestRanked->tbRank
+                        && wdl_tiebreak_score(rm) > wdl_tiebreak_score(*bestRanked)))
+                    bestRanked = &rm;
+            }
+            if (bestRanked && bestRanked->tbRank > 0)
+                Utility::move_to_front(
+                  rootMoves, [winMove = bestRanked->pv[0]](const auto& rm) {
+                      return rm == winMove;
+                  });
+        }
 
         if (!mainThread)
             continue;
@@ -606,27 +708,36 @@ bool Search::Worker::iterative_deepening() {
 }
 
 void Search::Worker::do_move(
-  Position& pos, const Move move, const bool givesCheck, const bool capture, Stack& ss) {
+  Position& pos, const Move move, const bool givesCheck, const bool capture, Stack* const ss) {
     // prefetch_key() does not model castling, en passant or promotion exactly.
     // The correction-history prefetches also approximate castling and promotion.
     // For these rare moves the prefetches land on unused lines.
     prefetch(tt.get_cluster(pos.prefetch_key(move)));
 
-    const Piece  pc = pos.moved_piece(move);
-    const Square to = move.to_sq();
+    if (ss != nullptr)
+    {
+        const Piece  pc = pos.moved_piece(move);
+        const Square to = move.to_sq();
 
-    prefetch(&(*(&ss - 1)->continuationCorrectionHistory)[pc][to]);
-    prefetch(&(*(&ss - 3)->continuationCorrectionHistory)[pc][to]);
-    prefetch(&(*(&ss - 5)->continuationCorrectionHistory)[pc][to]);
+        prefetch(&(*(ss - 1)->continuationCorrectionHistory)[pc][to]);
+        prefetch(&(*(ss - 3)->continuationCorrectionHistory)[pc][to]);
+        prefetch(&(*(ss - 5)->continuationCorrectionHistory)[pc][to]);
+    }
 
     ++nodes;
 
     Dirties& dirties = accumulatorStack.push(pos);
     pos.do_move(move, givesCheck, dirties, &sharedHistory);
 
-    ss.currentMove                   = move;
-    ss.continuationHistory           = &continuationHistory[ss.inCheck][capture][pc][to];
-    ss.continuationCorrectionHistory = &continuationCorrectionHistory[pc][to];
+    if (ss != nullptr)
+    {
+        auto& dirtyPiece = dirties.dirtyPiece;
+        ss->currentMove  = move;
+        ss->continuationHistory =
+          &continuationHistory[ss->inCheck][capture][dirtyPiece.pc][move.to_sq()];
+        ss->continuationCorrectionHistory =
+          &continuationCorrectionHistory[dirtyPiece.pc][move.to_sq()];
+    }
 }
 
 void Search::Worker::do_null_move(Position& pos, Stack* const ss) {
@@ -783,6 +894,139 @@ Value Search::Worker::search(
     ttData.value = ttHit ? value_from_tt(ttData.value, ss->ply, pos.rule60_count()) : VALUE_NONE;
     ss->ttPv     = excludedMove ? ss->ttPv : PvNode || (ttHit && ttData.is_pv);
     ttCapture    = ttData.move && pos.capture(ttData.move);
+
+    // Step 4b. Internal WDL probe -- SoftEval / Cutoff / ExactOutcome modes.
+    // SoftEval (default) probes capture boundaries (rule60 == 0) on BOTH PV and
+    // NonPV nodes and blends the tactical qsearch evaluation with a configurable
+    // WDL Win/Loss bonus (Draw = 0). This guides multi-capture entries into
+    // winning/drawing tablebases while preventing low-eval 200-move ultra-hard
+    // endgames (like KBBCCKAABN) from overriding faster high-eval off-table wins
+    // (c8e7 vs e0f0) or scaring a defending side out of resistance (g9e7).
+    if (!rootNode && !excludedMove && limits.wdl.internalProbe
+        && limits.wdl.internalMode != int(CycloneEgtb::InternalMode::Off)
+        && (!PvNode || limits.wdl.internalMode != int(CycloneEgtb::InternalMode::Cutoff))
+        && cycloneSession && cycloneSession->budget_available()
+        && CycloneEgtb::is_rule_eligible(pos) && ss->ply >= limits.wdl.minPly
+        && depth >= limits.wdl.probeDepth
+        && popcount(pos.pieces()) <= limits.wdl.maxPieces)
+    {
+        if (auto tb = cycloneSession->probe(pos))
+        {
+            ++tbHits;
+
+            if (limits.wdl.internalMode == int(CycloneEgtb::InternalMode::SoftEval))
+            {
+                // Never mask an immediate checkmate behind a soft score.
+                if (ss->inCheck && MoveList<EVASIONS>(pos).size() == 0)
+                {
+                    if constexpr (PvNode)
+                        ss->pv->clear();
+                    return mated_in(ss->ply);
+                }
+
+                constexpr Value MaxSoft = VALUE_TB_WIN_IN_MAX_PLY - 1;
+                constexpr Value MinSoft = VALUE_TB_LOSS_IN_MAX_PLY + 1;
+                const Value     bonus   = Value(limits.wdl.evalBonus);
+
+                if (tb->wdl == CycloneEgtb::WDL::Draw)
+                {
+                    if constexpr (PvNode)
+                        ss->pv->clear();
+                    cycloneSession->record_cutoff();
+                    return VALUE_DRAW;
+                }
+                else if (tb->wdl == CycloneEgtb::WDL::Win)
+                {
+                    // Fast path: soft(q) >= bonus for every non-mated q, so
+                    // beta <= bonus is already a proven fail-high without qsearch.
+                    if (beta <= bonus)
+                    {
+                        if constexpr (PvNode)
+                            ss->pv->clear();
+                        cycloneSession->record_cutoff();
+                        return bonus;
+                    }
+
+                    Value q;
+                    if constexpr (PvNode)
+                    {
+                        const Value qAlpha = alpha > bonus ? Value(alpha - bonus) : Value(0);
+                        const Value qBeta =
+                          std::min(VALUE_INFINITE, std::max(Value(qAlpha + 1), Value(beta - bonus)));
+                        q = qsearch<PV>(pos, ss, qAlpha, qBeta);
+                    }
+                    else
+                    {
+                        const Value qBeta = std::min(VALUE_INFINITE, Value(beta - bonus));
+                        q                 = qsearch<NonPV>(pos, ss, qBeta - 1, qBeta);
+                    }
+
+                    cycloneSession->record_cutoff();
+                    if (q >= VALUE_MATE_IN_MAX_PLY)
+                        return q;
+
+                    const int raw = std::max(int(q), 0) + int(bonus);
+                    return Value(std::clamp(raw, int(bonus), int(MaxSoft)));
+                }
+                else  // WDL::Loss
+                {
+                    // Fast path: soft(q) <= -bonus for every non-mating q, so
+                    // alpha >= -bonus is already a proven fail-low without qsearch.
+                    if (alpha >= -bonus)
+                    {
+                        if constexpr (PvNode)
+                            ss->pv->clear();
+                        cycloneSession->record_cutoff();
+                        return -bonus;
+                    }
+
+                    Value q;
+                    if constexpr (PvNode)
+                    {
+                        const Value qAlpha = std::max(-VALUE_INFINITE, Value(alpha + bonus));
+                        const Value qBeta  = beta < -bonus
+                                               ? std::max(Value(qAlpha + 1), Value(beta + bonus))
+                                               : Value(0);
+                        q = qsearch<PV>(pos, ss, qAlpha, qBeta);
+                    }
+                    else
+                    {
+                        const Value qBeta =
+                          std::max(Value(-VALUE_INFINITE + 1), Value(beta + bonus));
+                        q = qsearch<NonPV>(pos, ss, qBeta - 1, qBeta);
+                    }
+
+                    cycloneSession->record_cutoff();
+                    if (q <= VALUE_MATED_IN_MAX_PLY)
+                        return q;
+
+                    const int raw = std::min(int(q), 0) - int(bonus);
+                    return Value(std::clamp(raw, int(MinSoft), -int(bonus)));
+                }
+            }
+
+            const Value tbWin  = VALUE_TB - ss->ply;
+            const Value tbLose = -tbWin;
+
+            const Value v = tb->wdl == CycloneEgtb::WDL::Win  ? tbWin
+                          : tb->wdl == CycloneEgtb::WDL::Loss ? tbLose
+                                                              : VALUE_DRAW;
+            const Bound b = tb->wdl == CycloneEgtb::WDL::Win  ? BOUND_LOWER
+                          : tb->wdl == CycloneEgtb::WDL::Loss ? BOUND_UPPER
+                                                              : BOUND_EXACT;
+
+            if (limits.wdl.internalMode == int(CycloneEgtb::InternalMode::ExactOutcome)
+                || b == BOUND_EXACT
+                || (b == BOUND_LOWER && v >= beta)
+                || (b == BOUND_UPPER && v <= alpha))
+            {
+                if constexpr (PvNode)
+                    ss->pv->clear();
+                cycloneSession->record_cutoff();
+                return v;
+            }
+        }
+    }
 
     // Step 5. Static evaluation of the position
     Value unadjustedStaticEval = VALUE_NONE;
@@ -995,7 +1239,7 @@ Value Search::Worker::search(
             capture = pos.capture(move);
             assert(capture);
 
-            do_move(pos, move, pos.gives_check(move), capture, *ss);
+            do_move(pos, move, pos.gives_check(move), capture, ss);
             // Perform a preliminary qsearch to verify that the move holds
             value = -qsearch<NonPV>(pos, ss + 1, -probCutBeta, -probCutBeta + 1);
 
@@ -1111,10 +1355,9 @@ moves_loop:  // When in check, search starts here
             }
             else if (!ss->followPV || !PvNode)
             {
-                int history = (1024 * (*contHist[0])[movedPiece][move.to_sq()]
-                               + 1024 * (*contHist[1])[movedPiece][move.to_sq()]
-                               + 1024 * sharedHistory.pawn_entry(pos)[movedPiece][move.to_sq()])
-                            / 1024;
+                int history = (*contHist[0])[movedPiece][move.to_sq()]
+                            + (*contHist[1])[movedPiece][move.to_sq()]
+                            + sharedHistory.pawn_entry(pos)[movedPiece][move.to_sq()];
 
                 // Continuation history based pruning
                 if (history < -3020 * depth)
@@ -1161,8 +1404,7 @@ moves_loop:  // When in check, search starts here
             && is_valid(ttData.value) && !is_decisive(ttData.value) && (ttData.bound & BOUND_LOWER)
             && ttData.depth >= depth - 3 && !is_shuffling(move, ss, pos) && !seekMate)
         {
-            Value singularBeta =
-              ttData.value - (668 * depth + 1069 * (ss->ttPv && !PvNode) * depth) / 1024;
+            Value singularBeta  = ttData.value - (45 + 72 * (ss->ttPv && !PvNode)) * depth / 69;
             Depth singularDepth = newDepth / 2;
 
             ss->excludedMove = move;
@@ -1198,7 +1440,7 @@ moves_loop:  // When in check, search starts here
                     const int bonus =
                       std::clamp(int(value - ss->staticEval) * 660 / 1024,
                                  -CORRECTION_HISTORY_LIMIT / 4, CORRECTION_HISTORY_LIMIT / 4);
-                    update_correction_history(pos, ss, *this, 1024 * bonus / 1024);
+                    update_correction_history(pos, ss, *this, bonus);
                 }
 
                 return value;
@@ -1220,7 +1462,7 @@ moves_loop:  // When in check, search starts here
         u64 nodeCount = rootNode ? u64(nodes) : 0;
 
         // Step 17. Make the move
-        do_move(pos, move, givesCheck, capture, *ss);
+        do_move(pos, move, givesCheck, capture, ss);
 
         // Add extension to new depth
         newDepth += extension;
@@ -1229,7 +1471,7 @@ moves_loop:  // When in check, search starts here
 
         // Decrease reduction for PvNodes (*Scaler)
         if (ss->ttPv)
-            r -= 2357 + PvNode * 959 + (is_valid(ttData.value) && ttData.value > alpha) * 1114
+            r -= 2357 + PvNode * 959 + (ttData.value > alpha) * 1114
                + (ttData.depth >= depth) * (1136 + cutNode * 920);
 
         // Base reduction offset to compensate for other tweaks
@@ -1255,10 +1497,8 @@ moves_loop:  // When in check, search starts here
             r -= 2711;
 
         if (capture)
-            ss->statScore =
-              (962 * int(PieceValue[pos.captured_piece()])
-               + 128 * captureHistory[movedPiece][move.to_sq()][type_of(pos.captured_piece())])
-              / 128;
+            ss->statScore = 962 * int(PieceValue[pos.captured_piece()]) / 128
+                          + captureHistory[movedPiece][move.to_sq()][type_of(pos.captured_piece())];
         else
             ss->statScore =
               (2044 * mainHistory[us][move.raw()] + 1142 * (*contHist[0])[movedPiece][move.to_sq()]
@@ -1332,13 +1572,12 @@ moves_loop:  // When in check, search starts here
             (ss + 1)->pv = &pv;
             (ss + 1)->pv->clear();
 
-            // Extend 1-move PVs and moves from transposition table if we are
-            // about to dive into qsearch. Decisive score handling improves
-            // mate finding and retrograde analysis.
-            if ((rootNode && rootDepth >= 2)
-                || (move == ttData.move
-                    && ((is_valid(ttData.value) && is_decisive(ttData.value) && ttData.depth > 0)
-                        || ttData.depth > 1)))
+            // Extend move from transposition table if we are about to dive
+            // into qsearch. Decisive score handling improves mate finding
+            // and retrograde analysis.
+            if (move == ttData.move
+                && ((is_valid(ttData.value) && is_decisive(ttData.value) && ttData.depth > 0)
+                    || ttData.depth > 1))
                 newDepth = std::max(newDepth, 1);
 
             value = -search<PV>(pos, ss + 1, -beta, -alpha, newDepth, false);
@@ -1394,6 +1633,7 @@ moves_loop:  // When in check, search starts here
             {
                 rm.score = rm.uciScore = value;
                 rm.selDepth            = selDepth;
+                rm.pvSearchDepth       = rootDepth;
                 rm.unset_inexact();
 
                 if (value >= beta)
@@ -1468,7 +1708,7 @@ moves_loop:  // When in check, search starts here
             (capture ? capturesSearched : quietsSearched).push_back(move);
     }
 
-    // Step 23. Check for mate and stalemate, otherwise update best move and history stats
+    // Step 23. Check for mate and stalemate, otherwise update bestmove/countermove stats
 
     assert(moveCount || !ss->inCheck || excludedMove || !MoveList<ALL>(pos).size());
 
@@ -1492,7 +1732,7 @@ moves_loop:  // When in check, search starts here
             ttMoveHistory << (bestMove == ttData.move ? 799 : -863);
     }
 
-    // Bonus for the prior quiet move that caused the fail low
+    // Bonus for prior quiet countermove that caused the fail low
     else if (!priorCapture && prevSq != SQ_NONE)
     {
         int bonusScale = -231;
@@ -1517,7 +1757,7 @@ moves_loop:  // When in check, search starts here
             sharedHistory.pawn_entry(pos)[pos.piece_on(prevSq)][prevSq] << scaledBonus * 244 / 8192;
     }
 
-    // Bonus for the prior capture that caused the fail low
+    // Bonus for prior capture countermove that caused the fail low
     else if (prevSq != SQ_NONE)
     {
         assert(priorCapture);
@@ -1747,7 +1987,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
         }
 
         // Step 7. Make and search the move
-        do_move(pos, move, givesCheck, capture, *ss);
+        do_move(pos, move, givesCheck, capture, ss);
 
         value = -qsearch<nodeType>(pos, ss + 1, -beta, -alpha);
         undo_move(pos, move);
@@ -1836,15 +2076,23 @@ Value value_from_tt(Value v, int ply, int r60c) {
     if (!is_valid(v))
         return VALUE_NONE;
 
-    // Handle win
+    // Handle win (mate or TB)
+    if (is_tb_win(v))
+        // A WDL proof is static: it does not know the current rule60 counter.
+        // If the 120-move rule could fire before the (unknown) mate length,
+        // downgrade below the TB band so a historical false win cannot persist
+        // (docs 19.19 P2-fix, mirrors Stockfish's 50-move handling).
+        return VALUE_TB - v > 120 - r60c ? VALUE_TB_WIN_IN_MAX_PLY - 1 : v - ply;
     if (is_win(v))
-        // Downgrade a potentially false mate score
-        return VALUE_MATE - v > 120 - r60c ? VALUE_MATE_IN_MAX_PLY - 1 : v - ply;
+        // Downgrade a potentially false mate score below the TB/mate band
+        return VALUE_MATE - v > 120 - r60c ? VALUE_TB_WIN_IN_MAX_PLY - 1 : v - ply;
 
-    // Handle loss
+    // Handle loss (mate or TB)
+    if (is_tb_loss(v))
+        return VALUE_TB + v > 120 - r60c ? VALUE_TB_LOSS_IN_MAX_PLY + 1 : v + ply;
     if (is_loss(v))
-        // Downgrade a potentially false mate score
-        return VALUE_MATE + v > 120 - r60c ? VALUE_MATED_IN_MAX_PLY + 1 : v + ply;
+        // Downgrade a potentially false mate score above the TB/mate band
+        return VALUE_MATE + v > 120 - r60c ? VALUE_TB_LOSS_IN_MAX_PLY + 1 : v + ply;
 
     return v;
 }
@@ -1865,8 +2113,8 @@ void update_all_stats(const Position& pos,
     Piece                  movedPiece     = pos.moved_piece(bestMove);
     PieceType              capturedPiece;
 
-    int bonus = std::min(161 * depth - 87, 1608) + 331 * (bestMove == ttMove)
-              + 32 * (ss - 1)->statScore / 1024;
+    int bonus =
+      std::min(161 * depth - 87, 1608) + 331 * (bestMove == ttMove) + (ss - 1)->statScore / 32;
     int malus = std::min(859 * depth - 149, 2041);
 
     // Important: don't remove the cast to a 64-bit number else the multiplication
@@ -1994,52 +2242,102 @@ void SearchManager::output_pv(Search::Worker&           worker,
     auto&      pos       = worker.rootPos;
     usize      multiPV   = std::min(usize(worker.options["MultiPV"]), rootMoves.size());
 
+    // Keep the search's root order intact: it also drives move ordering and
+    // time management. For UCI output only, put proven WDL classes ahead of
+    // ordinary search scores once the root policy is allowed to rank them.
+    std::vector<const RootMove*> displayMoves;
+    displayMoves.reserve(rootMoves.size());
+    for (const auto& rm : rootMoves)
+        displayMoves.push_back(&rm);
+
+    const auto& wdl = worker.limits.wdl;
+    const bool rankOutput = wdl.rootProbe && wdl.rankingActive
+                         && std::any_of(rootMoves.begin(), rootMoves.end(), [](const RootMove& rm) {
+                                return rm.tbRank > 0 && rm.averageScore != -VALUE_INFINITE;
+                            });
+    if (rankOutput)
+        std::stable_sort(displayMoves.begin(), displayMoves.end(), [](const RootMove* a,
+                                                                      const RootMove* b) {
+            if (a->tbRank != b->tbRank)
+                return a->tbRank > b->tbRank;
+            return wdl_tiebreak_score(*a) > wdl_tiebreak_score(*b);
+        });
+
+    const u64 tbHits = threads.tb_hits() + wdl.rootTbHits;
+
     for (usize i = 0; i < multiPV; ++i)
     {
-        bool usePreviousScore = rootMoves[i].score == -VALUE_INFINITE;
+        const RootMove& rm = *displayMoves[i];
+        auto outcome = wdl.distanceOutcome;
+        if (!outcome && rm.wdlOutcome != int(CycloneEgtb::ProbeState::Miss))
+            outcome = static_cast<CycloneEgtb::WDL>(rm.wdlOutcome);
+        if (!outcome && i == 0)
+            outcome = wdl.rootOutcome;
+        const bool useDtmMate = wdl.dtmMate
+                            && (wdl.distanceOutcome
+                                || (i == 0 && outcome == wdl.rootOutcome));
+
+        const bool usePreviousScore = rm.score == -VALUE_INFINITE && !outcome;
 
         if (depth == 1 && usePreviousScore && i > 0)
             continue;
 
-        Depth d = usePreviousScore ? std::max(1, depth - 1) : depth;
-        Value v = usePreviousScore ? rootMoves[i].previousScore : rootMoves[i].uciScore;
+        Depth       d        = usePreviousScore ? std::max(1, depth - 1) : depth;
+        const Value rawScore = rm.score != -VALUE_INFINITE ? rm.uciScore : rm.previousScore;
+        // Display a search mate only when its sign agrees with the tablebase
+        // outcome. In particular, a proven draw always has score zero.
+        const bool realMate = is_valid(rawScore) && rawScore != -VALUE_INFINITE
+                           && std::abs(rawScore) >= VALUE_MATE_IN_MAX_PLY
+                           && (!outcome || (rawScore > 0 ? *outcome == CycloneEgtb::WDL::Win
+                                                        : *outcome == CycloneEgtb::WDL::Loss));
+        Value v = outcome && !realMate ? int(*outcome) * VALUE_TB : rawScore;
 
         if (v == -VALUE_INFINITE)
             v = VALUE_ZERO;
 
         std::string pv;
-        for (Move m : usePreviousScore ? rootMoves[i].previousPV : rootMoves[i].pv)
+        // A root move can retain a PV from an earlier iteration. Show its
+        // continuation only when this iteration actually produced that PV.
+        const auto& line = usePreviousScore ? rm.previousPV : rm.pv;
+        const bool currentWdlPv = rm.score != -VALUE_INFINITE && rm.pvSearchDepth == depth;
+        const usize pvLength = (outcome && !currentWdlPv && !realMate) ? 1 : line.size();
+        for (usize j = 0; j < pvLength; ++j)
+        {
+            const Move m = line[j];
             pv += UCIEngine::move(m) + " ";
+        }
 
         // Remove last whitespace
         if (!pv.empty())
             pv.pop_back();
 
-        auto wdl = worker.options["UCI_ShowWDL"] ? UCIEngine::wdl(v, pos) : "";
+        std::string wdlText;
+        if (worker.options["UCI_ShowWDL"])
+            wdlText = outcome ? std::string(UCIEngine::wdl(*outcome)) : UCIEngine::wdl(v, pos);
 
         // Scores cannot be both exact and inexact
-        assert(!(rootMoves[i].inexactLower && rootMoves[i].inexactUpper));
-        auto bound = rootMoves[i].inexactLower ? "lowerbound"
-                   : rootMoves[i].inexactUpper ? "upperbound"
+        assert(!(rm.inexactLower && rm.inexactUpper));
+        auto bound = rm.inexactLower ? "lowerbound"
+                   : rm.inexactUpper ? "upperbound"
                                                : "";
 
         InfoFull info;
 
         info.depth    = d;
-        info.selDepth = rootMoves[i].selDepth;
+        info.selDepth = (outcome && !currentWdlPv && !realMate) ? 0 : rm.selDepth;
         info.multiPV  = i + 1;
-        info.score    = {v, pos};
-        info.wdl      = wdl;
+        info.score    = useDtmMate ? Score{*wdl.dtmMate} : Score{v, pos};
+        info.wdl      = wdlText;
 
         // Previous scores are exact, even though their flags may say otherwise
-        if (!usePreviousScore)
+        if (!usePreviousScore && !useDtmMate && (!outcome || realMate))
             info.bound = bound;
 
         TimePoint time = std::max(TimePoint(1), tm.elapsed_time());
         info.timeMs    = time;
         info.nodes     = nodes;
         info.nps       = nodes * 1000 / time;
-        info.tbHits    = 0;
+        info.tbHits    = tbHits;
         info.pv        = pv;
         info.hashfull  = tt.hashfull();
 
