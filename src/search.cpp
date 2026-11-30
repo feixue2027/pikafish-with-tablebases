@@ -364,7 +364,6 @@ bool Search::Worker::iterative_deepening() {
         (ss + i)->ply = i;
 
     ss->pv = &pv;
-    ss->quietMultiExt = 0;
 
     if (mainThread)
     {
@@ -1178,7 +1177,6 @@ Value Search::Worker::search(
                 - int(threadIdx & 1);
         R -= seekMate * R / 2;
         do_null_move(pos, ss);
-        (ss + 1)->quietMultiExt = ss->quietMultiExt;
 
         Value nullValue = -search<NonPV>(pos, ss + 1, -beta, -beta + 1, depth - R, false);
 
@@ -1242,7 +1240,6 @@ Value Search::Worker::search(
             assert(capture);
 
             do_move(pos, move, pos.gives_check(move), capture, ss);
-            (ss + 1)->quietMultiExt = ss->quietMultiExt;
             // Perform a preliminary qsearch to verify that the move holds
             value = -qsearch<NonPV>(pos, ss + 1, -probCutBeta, -probCutBeta + 1);
 
@@ -1425,17 +1422,14 @@ moves_loop:  // When in check, search starts here
                 extension =
                   1 + (value < singularBeta - doubleMargin) + (value < singularBeta - tripleMargin);
 
-                if (extension > 1 && !PvNode && !ttCapture)
-                {
-                    // Limit chains of quiet singular extensions before they can inflate depth.
-                    if (ss->quietMultiExt >= 2 || depth >= rootDepth
-                        || pos.rule60_count() >= 100)
-                        extension = 1;
-                    else if (ss->ply >= rootDepth || newDepth + extension > rootDepth)
-                        extension = 2;
-                }
-
-                depth++;
+                // Stop quiet singular extensions once the search horizon has grown too far.
+                // Keep the current move at depth - 1 and avoid raising depth for later moves.
+                const int horizonThreshold = rootDepth + std::min(8, rootDepth / 3);
+                if (!PvNode && !capture && !givesCheck && !ss->inCheck
+                    && ss->ply + depth >= horizonThreshold)
+                    extension = 0;
+                else
+                    ++depth;
             }
 
             // Multi-cut pruning
@@ -1476,9 +1470,6 @@ moves_loop:  // When in check, search starts here
 
         // Step 17. Make the move
         do_move(pos, move, givesCheck, capture, ss);
-
-        // Charge the move's child only, including any re-search of that move.
-        (ss + 1)->quietMultiExt = ss->quietMultiExt + (!PvNode && !capture && extension > 1);
 
         // Add extension to new depth
         newDepth += extension;
@@ -2004,7 +1995,6 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
 
         // Step 7. Make and search the move
         do_move(pos, move, givesCheck, capture, ss);
-        (ss + 1)->quietMultiExt = ss->quietMultiExt;
 
         value = -qsearch<nodeType>(pos, ss + 1, -beta, -alpha);
         undo_move(pos, move);
