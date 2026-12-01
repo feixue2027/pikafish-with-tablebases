@@ -442,9 +442,9 @@ bool Search::Worker::iterative_deepening() {
             {
                 // Adjust the effective depth searched, but ensure at least one
                 // effective increment for every four searchAgain steps (see issue #2717).
-                Depth adjustedDepth = std::max(1, rootDepth - failedHighCnt - failHighRecovery
-                                                    - 3 * (searchAgainCounter + 1) / 4);
-                bestValue           = search<Root>(rootPos, ss, alpha, beta, adjustedDepth, false);
+                searchDepth = std::max(1, rootDepth - failedHighCnt - failHighRecovery
+                                           - 3 * (searchAgainCounter + 1) / 4);
+                bestValue   = search<Root>(rootPos, ss, alpha, beta, searchDepth, false);
 
                 // Bring the best move to the front. It is critical that sorting
                 // is done with a stable algorithm because all the values but the
@@ -1422,13 +1422,17 @@ moves_loop:  // When in check, search starts here
                 extension =
                   1 + (value < singularBeta - doubleMargin) + (value < singularBeta - tripleMargin);
 
-                // Stop quiet singular extensions once the search horizon has grown too far.
-                // Keep the current move at depth - 1 and avoid raising depth for later moves.
-                const int horizonThreshold = rootDepth + std::min(8, rootDepth / 3);
-                if (!PvNode && !capture && !givesCheck && !ss->inCheck
-                    && ss->ply + depth >= horizonThreshold)
-                    extension = 0;
-                else
+                if (!PvNode)
+                {
+                    // Allow more room for tactical lines while limiting chains of checks.
+                    const bool  quiet = !capture && !givesCheck && !ss->inCheck;
+                    const Depth limit = quiet ? searchDepth + std::min(8, searchDepth / 3)
+                                              : 2 * searchDepth;
+                    const Depth remaining = std::max(0, limit - (ss->ply + depth));
+                    extension             = std::min(extension, remaining);
+                }
+
+                if (extension > 0)
                     ++depth;
             }
 
