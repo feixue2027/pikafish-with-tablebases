@@ -111,14 +111,48 @@ bool lz4_decompress_raw(const uint8_t* src, size_t srcBytes,
             return false;
 
         // 匹配起点在虚拟窗口中的位置（可以为负 = offset 超出窗口 → 失败）
-        const long long pos = (long long)(dictTail + produced) - (long long)offset;
+        const int64_t pos = int64_t(dictTail + produced) - int64_t(offset);
         if (pos < 0)
             return false;                    // 回溯超出字典范围
-        for (size_t i = 0; i < matchLen; ++i) {
-            const long long v = pos + (long long)i;
-            dst[produced + i] = v < (long long)dictTail
-                                  ? dict[dictBase + size_t(v)]
-                                  : dst[size_t(v) - dictTail];
+
+        uint8_t* out = dst + produced;
+        size_t   rem = matchLen;
+
+        if (size_t(pos) >= dictTail) {
+            // Fast path: match lies entirely inside `dst`.
+            const uint8_t* srcPtr = dst + (size_t(pos) - dictTail);
+            if (offset >= rem) {
+                std::memcpy(out, srcPtr, rem);
+            } else if (offset == 1) {
+                std::memset(out, *srcPtr, rem);
+            } else if (offset >= 8) {
+                while (rem >= 8) {
+                    std::memcpy(out, srcPtr, 8);
+                    out    += 8;
+                    srcPtr += 8;
+                    rem    -= 8;
+                }
+                if (rem > 0)
+                    std::memcpy(out, srcPtr, rem);
+            } else {
+                for (size_t i = 0; i < rem; ++i)
+                    out[i] = srcPtr[i];
+            }
+        } else {
+            // Match starts in external dictionary and may cross into `dst`.
+            const size_t fromDict = std::min(rem, dictTail - size_t(pos));
+            std::memcpy(out, dict + dictBase + size_t(pos), fromDict);
+            out += fromDict;
+            rem -= fromDict;
+            if (rem > 0) {
+                const uint8_t* srcPtr = dst;
+                if (size_t(out - srcPtr) >= rem) {
+                    std::memcpy(out, srcPtr, rem);
+                } else {
+                    for (size_t i = 0; i < rem; ++i)
+                        out[i] = srcPtr[i];
+                }
+            }
         }
         produced += matchLen;
         if (produced == dstBytes)
@@ -434,31 +468,33 @@ bool MappedTableFile::parse_header(bool verifyChecksum) {
         }
 
         dirBaseOffset_[s] = static_cast<uint64_t>(p - base);
-        const uint8_t* dir = p;
-        for (uint32_t b = 0; b < blockCount; ++b) {
-            uint64_t relOff;
-            uint32_t recBytes;
-            if (isWdl) {
-                const uint8_t* e = dir + uint64_t(b) * entryBytes;
-                recBytes = uint16_t(e[0]) | (uint16_t(e[1]) << 8);
-                if (info.wdlDirOffsetBytes == 4)
-                    relOff = read_u32(e + 2);
-                else
-                    relOff = uint64_t(read_u32(e + 2))
-                           | (uint64_t(uint16_t(e[6]) | (uint16_t(e[7]) << 8)) << 32);
-                if (recBytes == 0)
-                    return false;
-            } else {
-                const uint64_t packed = read_u64(dir + uint64_t(b) * 8);
-                relOff = packed >> 20;
-                recBytes = uint32_t(packed & 0xFFFFF);
-                if (recBytes < 5) {
+        if (verifyChecksum) {
+            const uint8_t* dir = p;
+            for (uint32_t b = 0; b < blockCount; ++b) {
+                uint64_t relOff;
+                uint32_t recBytes;
+                if (isWdl) {
+                    const uint8_t* e = dir + uint64_t(b) * entryBytes;
+                    recBytes = uint16_t(e[0]) | (uint16_t(e[1]) << 8);
+                    if (info.wdlDirOffsetBytes == 4)
+                        relOff = read_u32(e + 2);
+                    else
+                        relOff = uint64_t(read_u32(e + 2))
+                               | (uint64_t(uint16_t(e[6]) | (uint16_t(e[7]) << 8)) << 32);
+                    if (recBytes == 0)
+                        return false;
+                } else {
+                    const uint64_t packed = read_u64(dir + uint64_t(b) * 8);
+                    relOff = packed >> 20;
+                    recBytes = uint32_t(packed & 0xFFFFF);
+                    if (recBytes < 5) {
+                        return false;
+                    }
+                }
+                if (relOff > info.compressedAreaBytes
+                    || recBytes > info.compressedAreaBytes - relOff) {
                     return false;
                 }
-            }
-            if (relOff > info.compressedAreaBytes
-                || recBytes > info.compressedAreaBytes - relOff) {
-                return false;
             }
         }
         p += dirBytes;
@@ -533,7 +569,11 @@ DecodeStatus MappedTableFile::decode_block(unsigned stream, uint32_t blockId,
         return DecodeStatus::BadBlock;
 
     const BlockRecord rec = block_record(stream, blockId);
-    if (rec.unpackedBytes > outputBytes)
+    const uint32_t    minRecBytes = (mode_ == Mode::WDL) ? 1u : 5u;
+    if (rec.recordBytes < minRecBytes
+        || rec.relativeOffset > info.compressedAreaBytes
+        || rec.recordBytes > info.compressedAreaBytes - rec.relativeOffset
+        || rec.unpackedBytes > outputBytes)
         return DecodeStatus::BadBlock;
 
     const uint8_t* base = static_cast<const uint8_t*>(mapBase_);

@@ -53,14 +53,73 @@ bool is_rule_eligible(const Position& pos) noexcept {
 }
 
 struct Manager::Impl {
-    // One loaded table.
+    // One cataloged table (opened & mmap'd lazily on first probe unless
+    // verifyChecksum is enabled, matching Stockfish Syzygy's zero-cost startup).
     struct TableMeta {
-        uint64_t                               id = 0;
-        MaterialSignature                      fileMaterial;
-        MaterialSignature                      canonicalMaterial;
-        bool                                   symmetricMaterial = false;
-        TableRankConfig                        rankConfig;
-        std::shared_ptr<const MappedTableFile> file;
+        uint64_t              id = 0;
+        std::filesystem::path path;
+        std::string           stem;
+        Mode                  mode              = Mode::WDL;
+        bool                  verifyChecksum    = false;
+        MaterialSignature     fileMaterial;
+        MaterialSignature     canonicalMaterial;
+        bool                  symmetricMaterial = false;
+        TableRankConfig       rankConfig;
+
+        mutable std::once_flag                         openOnce;
+        mutable std::atomic<const MappedTableFile*>    fastFile{nullptr};
+        mutable std::atomic<bool>                      openFailed{false};
+        mutable std::shared_ptr<const MappedTableFile> ownedFile;
+
+        const MappedTableFile* ensure_open() const {
+            if (const MappedTableFile* f = fastFile.load(std::memory_order_acquire))
+                return f;
+            if (openFailed.load(std::memory_order_acquire))
+                return nullptr;
+
+            std::call_once(openOnce, [this]() {
+                auto loaded = MappedTableFile::open(path, mode, verifyChecksum);
+                if (!loaded.ok || !loaded.file) {
+                    openFailed.store(true, std::memory_order_release);
+                    return;
+                }
+                const MappedTableFile& f     = *loaded.file;
+                const bool             isWdl = f.mode() == Mode::WDL;
+                for (unsigned s = 0; s < f.stream_count(); ++s) {
+                    if (f.stream_absent(s))
+                        continue;
+                    const StreamInfo& si = f.stream(s);
+                    const uint64_t    n  = si.blockCount;
+                    if (n == 0) {
+                        openFailed.store(true, std::memory_order_release);
+                        return;
+                    }
+                    const uint64_t entriesPer = isWdl
+                                                ? uint64_t(si.blockBytes) * 4u
+                                                : uint64_t(si.blockBytes) / 2u;
+                    const uint64_t lastEntries = isWdl
+                                                 ? uint64_t(si.lastBlockBytes) * 4u
+                                                 : uint64_t(si.lastBlockBytes) / 2u;
+                    const uint64_t phys = entriesPer * (n - 1)
+                                        + (si.lastBlockBytes ? lastEntries : entriesPer);
+                    const bool ok = isWdl ? (phys >= rankConfig.logicalEntryCount)
+                                          : (phys == rankConfig.logicalEntryCount);
+                    if (!ok) {
+                        std::fprintf(
+                          stderr,
+                          "[cegtb] size reject '%s': stream%u phys=%llu logical=%llu\n",
+                          stem.c_str(), s, (unsigned long long) phys,
+                          (unsigned long long) rankConfig.logicalEntryCount);
+                        openFailed.store(true, std::memory_order_release);
+                        return;
+                    }
+                }
+                ownedFile = std::move(loaded.file);
+                fastFile.store(ownedFile.get(), std::memory_order_release);
+            });
+
+            return fastFile.load(std::memory_order_acquire);
+        }
     };
 
     struct TableBinding {
@@ -130,20 +189,27 @@ struct Manager::Impl {
         uint64_t                       epoch        = 0;
     };
 
-    // 512 KB lock-free direct-mapped position WDL transposition cache
-    // (65536 x 8 bytes). Physically isolated from the main TT and keyed by
-    // (pos.key() ^ epochSalt) so catalog reloads or cache clears automatically
-    // invalidate old entries. A hit bypasses locate() and block cache lookups.
+    // 2 MiB lock-free 8-way set-associative position WDL cache
+    // (32768 cache-line-aligned buckets x 8 ways = 262,144 entries).
+    // Physically isolated from the main TT and keyed by (pos.key() ^ epochSalt)
+    // so catalog reloads automatically invalidate stale entries. Every lookup
+    // touches exactly one 64-byte CPU cache line with zero locks.
     struct WdlPositionHash {
-        static constexpr size_t SLOTS = 1u << 16;  // 64K entries = 512 KB
-        static constexpr size_t MASK  = SLOTS - 1;
+        static constexpr size_t WAYS        = 8;
+        static constexpr size_t NUM_BUCKETS = 1u << 15;  // 32K x 64B = 2 MiB
+        static constexpr size_t BUCKET_MASK = NUM_BUCKETS - 1;
 
-        std::vector<std::atomic<uint64_t>> table;
+        struct alignas(64) Bucket {
+            std::array<std::atomic<uint64_t>, WAYS> ways;
+            Bucket() {
+                for (auto& w : ways)
+                    w.store(0, std::memory_order_relaxed);
+            }
+        };
 
-        WdlPositionHash() : table(SLOTS) {
-            for (auto& s : table)
-                s.store(0, std::memory_order_relaxed);
-        }
+        std::unique_ptr<Bucket[]> buckets;
+
+        WdlPositionHash() : buckets(new Bucket[NUM_BUCKETS]()) {}
 
         static uint64_t make_tag(uint64_t posKey, uint64_t epochSalt) noexcept {
             // High 62 bits hold the non-zero tag; low 2 bits hold WDL code
@@ -154,24 +220,44 @@ struct Manager::Impl {
             return tag;
         }
 
+        static size_t bucket_index(uint64_t posKey) noexcept {
+            return size_t((posKey ^ (posKey >> 32)) & BUCKET_MASK);
+        }
+
         bool find(uint64_t posKey, uint64_t epochSalt, WDL& outWdl) const noexcept {
-            const uint64_t tag   = make_tag(posKey, epochSalt);
-            const size_t   slot  = size_t((posKey ^ (posKey >> 32)) & MASK);
-            const uint64_t entry = table[slot].load(std::memory_order_relaxed);
-            if ((entry & ~uint64_t(3)) != tag)
-                return false;
-            const uint64_t code = entry & 3;
-            if (code == 0)
-                return false;
-            outWdl = code == 3 ? WDL::Win : code == 1 ? WDL::Loss : WDL::Draw;
-            return true;
+            const uint64_t tag = make_tag(posKey, epochSalt);
+            const Bucket&  b   = buckets[bucket_index(posKey)];
+            for (size_t i = 0; i < WAYS; ++i) {
+                const uint64_t entry = b.ways[i].load(std::memory_order_relaxed);
+                if ((entry & ~uint64_t(3)) == tag) {
+                    const uint64_t code = entry & 3;
+                    if (code == 0)
+                        return false;
+                    outWdl = code == 3 ? WDL::Win : code == 1 ? WDL::Loss : WDL::Draw;
+                    return true;
+                }
+            }
+            return false;
         }
 
         void insert(uint64_t posKey, uint64_t epochSalt, WDL wdl) noexcept {
-            const uint64_t tag  = make_tag(posKey, epochSalt);
-            const uint64_t code = wdl == WDL::Win ? 3 : wdl == WDL::Loss ? 1 : 2;
-            const size_t   slot = size_t((posKey ^ (posKey >> 32)) & MASK);
-            table[slot].store(tag | code, std::memory_order_relaxed);
+            const uint64_t tag    = make_tag(posKey, epochSalt);
+            const uint64_t code   = wdl == WDL::Win ? 3 : wdl == WDL::Loss ? 1 : 2;
+            const uint64_t packed = tag | code;
+            Bucket&        b      = buckets[bucket_index(posKey)];
+
+            size_t emptyWay = WAYS;
+            for (size_t i = 0; i < WAYS; ++i) {
+                const uint64_t entry = b.ways[i].load(std::memory_order_relaxed);
+                if ((entry & ~uint64_t(3)) == tag) {
+                    b.ways[i].store(packed, std::memory_order_relaxed);
+                    return;
+                }
+                if (emptyWay == WAYS && entry == 0)
+                    emptyWay = i;
+            }
+            const size_t victim = emptyWay < WAYS ? emptyWay : size_t((posKey >> 16) & (WAYS - 1));
+            b.ways[victim].store(packed, std::memory_order_relaxed);
         }
     };
 
@@ -281,9 +367,10 @@ struct Manager::Impl {
                         continue;
                     }
 
-                    auto loaded = MappedTableFile::open(it->path(), mode,
-                                                        config.verifyChecksum);
-                    if (!loaded.ok) {
+                    // Reject obviously truncated files without opening/mmapping.
+                    const auto fsize = std::filesystem::file_size(it->path(), ec);
+                    if (ec || fsize < 16) {
+                        ec.clear();
                         ++result.rejected;
                         continue;
                     }
@@ -296,50 +383,24 @@ struct Manager::Impl {
                         continue;
                     }
 
-                    const MappedTableFile& f      = *loaded.file;
-                    const bool             isWdl  = f.mode() == Mode::WDL;
-                    bool                   sizeOk = true;
-                    for (unsigned s = 0; s < f.stream_count(); ++s) {
-                        if (f.stream_absent(s))
-                            continue;
-                        const StreamInfo& si = f.stream(s);
-                        const uint64_t    n  = si.blockCount;
-                        if (n == 0) {
-                            sizeOk = false;
-                            break;
-                        }
-                        const uint64_t entriesPer = isWdl
-                                                    ? uint64_t(si.blockBytes) * 4u
-                                                    : uint64_t(si.blockBytes) / 2u;
-                        const uint64_t lastEntries = isWdl
-                                                     ? uint64_t(si.lastBlockBytes) * 4u
-                                                     : uint64_t(si.lastBlockBytes) / 2u;
-                        const uint64_t phys = entriesPer * (n - 1)
-                                            + (si.lastBlockBytes ? lastEntries : entriesPer);
-                        const bool ok = isWdl ? (phys >= rank->logicalEntryCount)
-                                              : (phys == rank->logicalEntryCount);
-                        if (!ok) {
-                            sizeOk = false;
-                            std::fprintf(
-                              stderr,
-                              "[cegtb] size reject '%s': stream%u phys=%llu logical=%llu\n",
-                              stem.c_str(), s, (unsigned long long) phys,
-                              (unsigned long long) rank->logicalEntryCount);
-                            break;
-                        }
-                    }
-                    if (!sizeOk) {
-                        ++result.rejected;
-                        continue;
-                    }
-
                     auto meta               = std::make_shared<TableMeta>();
                     meta->id                = gNextTableId.fetch_add(1, std::memory_order_relaxed);
+                    meta->path              = it->path();
+                    meta->stem              = stem;
+                    meta->mode              = mode;
+                    meta->verifyChecksum    = config.verifyChecksum;
                     meta->fileMaterial      = fileSig;
                     meta->canonicalMaterial = canonSig;
                     meta->symmetricMaterial = parsed->symmetric;
                     meta->rankConfig        = *rank;
-                    meta->file              = std::move(loaded.file);
+
+                    // When checksum verification is explicitly requested, open
+                    // and validate eagerly so corrupt files are rejected at load.
+                    // Otherwise keep lazy (zero mmap / zero disk read at startup).
+                    if (config.verifyChecksum && !meta->ensure_open()) {
+                        ++result.rejected;
+                        continue;
+                    }
 
                     rawBindings[pack_material_key(fileSig)] = TableBinding{meta.get(), false};
                     if (!meta->symmetricMaterial) {
@@ -418,9 +479,13 @@ struct Manager::Impl {
       bool*               outL1Hit        = nullptr,
       bool*               outDecompressed = nullptr,
       size_t*             outDecompBytes  = nullptr) const {
-        const TableMeta& table        = *binding.table;
-        const bool       materialFlip = binding.materialFlip;
-        const bool       isWdl        = table.file->mode() == Mode::WDL;
+        const TableMeta&       table = *binding.table;
+        const MappedTableFile* file  = table.ensure_open();
+        if (!file)
+            return std::nullopt;
+
+        const bool materialFlip = binding.materialFlip;
+        const bool isWdl        = file->mode() == Mode::WDL;
 
         auto addr = locate(pos, table.rankConfig, materialFlip, table.symmetricMaterial);
         if (!addr)
@@ -428,7 +493,7 @@ struct Manager::Impl {
 
         // Missing stream: lzdtc/lzdtm all-zero implicit data -> draw;
         // lzw constant stream -> constant code (0 draw, 1 loss, 2 win).
-        if (table.file->stream_absent(addr->stream)) {
+        if (file->stream_absent(addr->stream)) {
             if (outL1Hit)
                 *outL1Hit = false;
             if (outDecompressed)
@@ -436,7 +501,7 @@ struct Manager::Impl {
             if (outDecompBytes)
                 *outDecompBytes = 0;
             if (isWdl) {
-                const uint8_t code = table.file->stream(addr->stream).wdlConstant;
+                const uint8_t code = file->stream(addr->stream).wdlConstant;
                 if (code == 2)
                     return ProbeResult{WDL::Win, 0, 0};
                 if (code == 1)
@@ -448,7 +513,7 @@ struct Manager::Impl {
             return ProbeResult{WDL::Draw, 0, 0};
         }
 
-        const StreamInfo& si = table.file->stream(addr->stream);
+        const StreamInfo& si              = file->stream(addr->stream);
         const uint32_t    entriesPerBlock = isWdl ? si.blockBytes * 4 : si.blockBytes / 2;
         const uint64_t    blockId         = addr->index / entriesPerBlock;
         const uint32_t    inBlock         = uint32_t(addr->index - blockId * entriesPerBlock);
@@ -458,31 +523,35 @@ struct Manager::Impl {
         BlockKey key;
         key.tableId = table.id;
         key.stream  = addr->stream;
-        key.kind    = uint8_t(table.file->mode());
+        key.kind    = uint8_t(file->mode());
         key.blockId = uint32_t(blockId);
 
-        const auto loader = [&]() -> std::shared_ptr<const Block> {
+        const auto loader = [&](Block& b) -> bool {
             const uint32_t unpackedBytes = si.unpacked_bytes(uint32_t(blockId));
-            auto           b             = std::make_shared<Block>();
             if (isWdl) {
-                b->bytes.resize(unpackedBytes);
-                const auto st = table.file->decode_block(
-                  addr->stream, uint32_t(blockId), b->bytes.data(), b->bytes.size());
-                if (st != DecodeStatus::OK)
-                    return nullptr;
+                if (b.words.capacity() > 0) {
+                    b.words.clear();
+                    b.words.shrink_to_fit();
+                }
+                b.bytes.resize(unpackedBytes);
+                return file->decode_block(
+                         addr->stream, uint32_t(blockId), b.bytes.data(), b.bytes.size())
+                    == DecodeStatus::OK;
             } else {
-                b->words.resize(unpackedBytes / 2);
-                const auto st = table.file->decode_block(
-                  addr->stream, uint32_t(blockId),
-                  reinterpret_cast<uint8_t*>(b->words.data()),
-                  b->words.size() * sizeof(uint16_t));
-                if (st != DecodeStatus::OK)
-                    return nullptr;
+                if (b.bytes.capacity() > 0) {
+                    b.bytes.clear();
+                    b.bytes.shrink_to_fit();
+                }
+                b.words.resize(unpackedBytes / 2);
+                return file->decode_block(
+                         addr->stream, uint32_t(blockId),
+                         reinterpret_cast<uint8_t*>(b.words.data()),
+                         b.words.size() * sizeof(uint16_t))
+                    == DecodeStatus::OK;
             }
-            return b;
         };
 
-        const Block*                rawBlock = nullptr;
+        const Block*                 rawBlock = nullptr;
         std::shared_ptr<const Block> pinnedBlock;
         if (l1) {
             rawBlock = cache.get_or_load_with_l1(
@@ -496,7 +565,7 @@ struct Manager::Impl {
 
         ProbeResult out;
         if (isWdl) {
-            const EntryValue ev = table.file->decode_wdl_value(
+            const EntryValue ev = file->decode_wdl_value(
               addr->stream, rawBlock->bytes.data(), rawBlock->bytes.size(), inBlock);
             if (ev.state < 0)
                 return std::nullopt;  // corrupt / reserved 2-bit code
@@ -509,7 +578,7 @@ struct Manager::Impl {
         if (inBlock >= rawBlock->words.size())
             return std::nullopt;
         const uint16_t   word = rawBlock->words[inBlock];
-        const EntryValue ev   = table.file->decode_word(addr->stream, word);
+        const EntryValue ev   = file->decode_word(addr->stream, word);
         out.wdl               = ev.state == 2 ? WDL::Win : ev.state == 0 ? WDL::Loss : WDL::Draw;
         out.ruleLoop          = ev.loop;
         out.distance          = ev.distanceCode;

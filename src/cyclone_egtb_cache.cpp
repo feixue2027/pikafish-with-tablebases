@@ -28,23 +28,42 @@ size_t estimate_block_bytes(const Block& block) noexcept {
 
 class alignas(64) BlockCache::Shard {
    public:
-    std::mutex mutex;
-    size_t     budget    = 0;
-    size_t     bytes     = 0;
-    size_t     clockHand = 0;
+    static constexpr size_t MaxFreeBlocks = 16;
+
+    std::mutex              mutex;
+    std::condition_variable cv;
+    uint32_t                waiters   = 0;
+    size_t                  budget    = 0;
+    size_t                  bytes     = 0;
+    size_t                  clockHand = 0;
 
     struct Entry {
-        std::shared_ptr<const Block>             block;
-        size_t                                   bytes      = 0;
-        bool                                     loading    = false;
-        bool                                     failed     = false;
-        bool                                     referenced = true;
-        bool                                     inRing     = false;
-        std::shared_ptr<std::condition_variable> cv;
+        std::shared_ptr<Block> block;
+        size_t                 bytes      = 0;
+        bool                   loading    = false;
+        bool                   failed     = false;
+        bool                   referenced = true;
+        bool                   inRing     = false;
     };
 
     std::unordered_map<BlockKey, Entry, BlockKeyHash> map;
     std::vector<BlockKey>                             clockRing;
+    std::vector<std::shared_ptr<Block>>               freeBlocks;
+
+    void recycle(std::shared_ptr<Block>&& b) noexcept {
+        // Only recycle when exclusively owned (not pinned in any thread L1).
+        if (b && b.use_count() == 1 && freeBlocks.size() < MaxFreeBlocks)
+            freeBlocks.push_back(std::move(b));
+    }
+
+    std::shared_ptr<Block> acquire_block() {
+        if (!freeBlocks.empty()) {
+            auto b = std::move(freeBlocks.back());
+            freeBlocks.pop_back();
+            return b;
+        }
+        return std::make_shared<Block>();
+    }
 
     // Evict using CLOCK (second-chance) until bytes <= budget.
     // Must be called with `mutex` held. Keeps at least `keepMin` resident
@@ -79,18 +98,17 @@ class alignas(64) BlockCache::Shard {
                 continue;
             }
 
-            // Evict victim.
+            // Evict victim and recycle its buffer if exclusively owned.
             bytes -= std::min(bytes, it->second.bytes);
+            std::shared_ptr<Block> victim = std::move(it->second.block);
             map.erase(it);
+            recycle(std::move(victim));
             clockRing[clockHand] = clockRing.back();
             clockRing.pop_back();
             ++evicted;
         }
         return evicted;
     }
-
-   private:
-    static size_t size_tVia(size_t v) noexcept { return v; }
 };
 
 BlockCache::BlockCache(size_t byteBudget, unsigned shards) :
@@ -125,17 +143,15 @@ void BlockCache::clear() {
     generation_.fetch_add(1, std::memory_order_acq_rel);
     for (auto& s : shards_) {
         std::lock_guard<std::mutex> lock(s->mutex);
-        for (auto& item : s->map) {
-            auto& entry = item.second;
-            if (entry.loading && entry.cv) {
-                entry.loading = false;
-                entry.cv->notify_all();
-            }
-        }
+        for (auto& item : s->map)
+            item.second.loading = false;
         s->map.clear();
         s->clockRing.clear();
+        s->freeBlocks.clear();
         s->clockHand = 0;
         s->bytes     = 0;
+        if (s->waiters > 0)
+            s->cv.notify_all();
     }
 }
 
@@ -153,17 +169,17 @@ BlockCache::Shard& BlockCache::shard_for(const BlockKey& key) const {
 }
 
 std::shared_ptr<const Block> BlockCache::get_or_load_l2(
-  const BlockKey&                                      key,
-  const std::function<std::shared_ptr<const Block>()>& loader,
-  bool*                                                outDecompressed,
-  size_t*                                              outDecompBytes) {
+  const BlockKey&                   key,
+  const std::function<bool(Block&)>& loader,
+  bool*                             outDecompressed,
+  size_t*                           outDecompBytes) {
     if (outDecompressed)
         *outDecompressed = false;
     if (outDecompBytes)
         *outDecompBytes = 0;
 
-    Shard& shard = shard_for(key);
-    std::shared_ptr<std::condition_variable> myCv;
+    Shard&                 shard = shard_for(key);
+    std::shared_ptr<Block> block;
 
     // Fast path: check L2 shard.
     {
@@ -181,12 +197,14 @@ std::shared_ptr<const Block> BlockCache::get_or_load_l2(
                 return nullptr;
             }
             if (it->second.loading) {
-                // Single-flight: wait for the loading thread to finish.
-                const auto cv = it->second.cv;
-                cv->wait(lock, [&] {
+                // Single-flight: wait on the shard's shared condition_variable
+                // (zero per-miss heap allocation).
+                ++shard.waiters;
+                shard.cv.wait(lock, [&] {
                     const auto cur = shard.map.find(key);
                     return cur == shard.map.end() || !cur->second.loading;
                 });
+                --shard.waiters;
                 const auto cur = shard.map.find(key);
                 if (cur == shard.map.end() || !cur->second.block)
                     return nullptr;
@@ -196,36 +214,34 @@ std::shared_ptr<const Block> BlockCache::get_or_load_l2(
             }
         }
 
-        // Miss: insert single-flight loading placeholder.
+        // Miss: acquire a recycled block buffer and insert loading placeholder.
         misses_.fetch_add(1, std::memory_order_relaxed);
-        myCv = std::make_shared<std::condition_variable>();
+        block = shard.acquire_block();
         Shard::Entry entry;
         entry.loading = true;
-        entry.cv      = myCv;
         shard.map.emplace(key, std::move(entry));
     }
 
-    // Decompress outside the shard lock.
-    std::shared_ptr<const Block> block = loader();
+    // Decompress outside the shard lock directly into the acquired buffer.
+    const bool ok = loader(*block);
 
     std::unique_lock<std::mutex> lock(shard.mutex);
     auto it = shard.map.find(key);
     if (it == shard.map.end()) {
         // Cache was cleared while we were decompressing.
-        if (myCv)
-            myCv->notify_all();
-        return block;
+        if (shard.waiters > 0)
+            shard.cv.notify_all();
+        return ok ? std::shared_ptr<const Block>(std::move(block)) : nullptr;
     }
 
-    const auto cv = it->second.cv ? it->second.cv : myCv;
-    if (!block) {
+    if (!ok) {
         // Negative-cache the failure for the rest of this generation so
         // repeated hits to a corrupt block fail fast without re-decompressing.
         it->second.loading = false;
         it->second.failed  = true;
-        it->second.cv.reset();
-        if (cv)
-            cv->notify_all();
+        shard.recycle(std::move(block));
+        if (shard.waiters > 0)
+            shard.cv.notify_all();
         return nullptr;
     }
 
@@ -243,7 +259,6 @@ std::shared_ptr<const Block> BlockCache::get_or_load_l2(
     it->second.loading    = false;
     it->second.failed     = false;
     it->second.referenced = true;
-    it->second.cv.reset();
     if (!it->second.inRing) {
         it->second.inRing = true;
         shard.clockRing.push_back(key);
@@ -254,18 +269,18 @@ std::shared_ptr<const Block> BlockCache::get_or_load_l2(
     if (evicted > 0)
         evictions_.fetch_add(evicted, std::memory_order_relaxed);
 
-    if (cv)
-        cv->notify_all();
+    if (shard.waiters > 0)
+        shard.cv.notify_all();
     return block;
 }
 
 const Block* BlockCache::get_or_load_with_l1(
-  BlockL1Cache&                                        l1,
-  const BlockKey&                                      key,
-  const std::function<std::shared_ptr<const Block>()>& loader,
-  bool*                                                outL1Hit,
-  bool*                                                outDecompressed,
-  size_t*                                              outDecompBytes) {
+  BlockL1Cache&                     l1,
+  const BlockKey&                   key,
+  const std::function<bool(Block&)>& loader,
+  bool*                             outL1Hit,
+  bool*                             outDecompressed,
+  size_t*                           outDecompBytes) {
     const uint64_t gen = generation_.load(std::memory_order_acquire);
     if (const Block* hit = l1.find(instanceId_, gen, key)) {
         if (outL1Hit)
@@ -287,8 +302,8 @@ const Block* BlockCache::get_or_load_with_l1(
 }
 
 std::shared_ptr<const Block> BlockCache::get_or_load(
-  const BlockKey&                                      key,
-  const std::function<std::shared_ptr<const Block>()>& loader) {
+  const BlockKey&                   key,
+  const std::function<bool(Block&)>& loader) {
     const uint64_t gen = generation_.load(std::memory_order_acquire);
     if (tlsL1.cacheId == instanceId_ && tlsL1.generation == gen) {
         const size_t slot = BlockKeyHash{}(key) & (BlockL1Cache::WAYS - 1);

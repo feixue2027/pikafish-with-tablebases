@@ -113,20 +113,21 @@ class BlockCache {
     }
 
     // Look up a block using the caller's thread/session L1 first, falling back
-    // to the sharded L2 cache. Returns a raw pointer owned by `l1` on success,
-    // or nullptr on error. Sets *outL1Hit / *outDecompressed when provided.
+    // to the sharded L2 cache. On an L2 miss, `loader(Block&)` decompresses
+    // directly into a recycled block buffer to avoid steady-state heap churn.
+    // Returns a raw pointer owned by `l1` on success, or nullptr on error.
     const Block* get_or_load_with_l1(
-      BlockL1Cache&                                        l1,
-      const BlockKey&                                      key,
-      const std::function<std::shared_ptr<const Block>()>& loader,
-      bool*                                                outL1Hit        = nullptr,
-      bool*                                                outDecompressed = nullptr,
-      size_t*                                              outDecompBytes  = nullptr);
+      BlockL1Cache&                     l1,
+      const BlockKey&                   key,
+      const std::function<bool(Block&)>& loader,
+      bool*                             outL1Hit        = nullptr,
+      bool*                             outDecompressed = nullptr,
+      size_t*                           outDecompBytes  = nullptr);
 
     // Convenience wrapper using a thread-local L1 cache.
     std::shared_ptr<const Block> get_or_load(
-      const BlockKey&                                      key,
-      const std::function<std::shared_ptr<const Block>()>& loader);
+      const BlockKey&                   key,
+      const std::function<bool(Block&)>& loader);
 
     // L2 statistics (atomic, approximate under concurrency).
     uint64_t hits() const { return hits_.load(std::memory_order_relaxed); }
@@ -149,10 +150,10 @@ class BlockCache {
 
     Shard& shard_for(const BlockKey& key) const;
     std::shared_ptr<const Block> get_or_load_l2(
-      const BlockKey&                                      key,
-      const std::function<std::shared_ptr<const Block>()>& loader,
-      bool*                                                outDecompressed,
-      size_t*                                              outDecompBytes);
+      const BlockKey&                   key,
+      const std::function<bool(Block&)>& loader,
+      bool*                             outDecompressed,
+      size_t*                           outDecompBytes);
 };
 
 }  // namespace Stockfish::CycloneEgtb
