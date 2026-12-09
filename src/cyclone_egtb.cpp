@@ -799,8 +799,10 @@ struct Manager::Impl {
         return probe_root_partial_with_catalog(pos, searchMoves, wdl_snapshot());
     }
 
-    std::vector<std::string> probe_pv_wdl(Position& pos, int maxDepth,
-                                         const std::string& firstMove) const {
+    std::vector<std::string> probe_pv_wdl(Position&                  pos,
+                                          int                        maxDepth,
+                                          const std::string&         firstMove,
+                                          std::optional<ProbeResult> firstChild) const {
         std::vector<std::string> line;
         if (maxDepth <= 0)
             return line;
@@ -813,34 +815,71 @@ struct Manager::Impl {
             return line;
         const Mode probeMode = catalog->config.mode;
 
-        std::vector<Move>      playedMoves;
+        std::vector<Move> playedMoves;
         playedMoves.reserve(static_cast<size_t>(maxDepth));
 
-        for (int ply = 0; ply < maxDepth; ++ply) {
+        std::optional<ProbeResult> curDirect;
+        bool                       curDirectProbed = false;
+        int                        startPly        = 0;
+
+        // Ply 0 fast path: when the root move is already chosen by the caller,
+        // apply it directly without re-probing the child tablebase entry.
+        if (!firstMove.empty()) {
+            Move found = Move::none();
+            for (const Move move : MoveList<ALL>(pos)) {
+                if (coordinate_move(move) == firstMove) {
+                    found = move;
+                    break;
+                }
+            }
+            if (found == Move::none())
+                return line;
+
+            line.push_back(firstMove);
+            pos.do_move(found);
+            playedMoves.push_back(found);
+            startPly = 1;
+
+            if (firstChild) {
+                curDirect       = *firstChild;
+                curDirectProbed = true;
+            }
+
+            Value dummy = VALUE_NONE;
+            if (maxDepth <= 1 || pos.rule_judge(dummy, 1) || MoveList<ALL>(pos).size() == 0) {
+                pos.undo_move(found);
+                return line;
+            }
+        }
+
+        for (int ply = startPly; ply < maxDepth; ++ply) {
             std::optional<ProbeValue>  best;
+            std::optional<ProbeResult> bestChild;
             Move                       bestMove = Move::none();
-            std::optional<ProbeResult> curDirect;
-            bool                       curDirectProbed = false;
-            bool                       anyMiss         = false;
+            bool                       anyMiss  = false;
+
+            if (probeMode == Mode::DTM && !curDirectProbed) {
+                curDirectProbed = true;
+                curDirect       = probe_with_catalog(pos, catalog);
+            }
+
+            // In DTM mode, knowing the current position's retrograde distance D
+            // lets us stop scanning legal moves the instant we find a safe move
+            // achieving the Bellman optimum (D - 1 or mate-in-1), skipping most
+            // block decompressions per ply.
+            const bool canDtmEarlyExit =
+              probeMode == Mode::DTM && curDirect && curDirect->wdl != WDL::Draw
+              && curDirect->distance > 0
+              && (curDirect->wdl == WDL::Win || pos.rule60_count() < 118);
 
             for (const Move move : MoveList<ALL>(pos)) {
-                if (ply == 0 && !firstMove.empty() && coordinate_move(move) != firstMove)
-                    continue;
-
                 pos.do_move(move);
                 auto child = probe_child_after_root_move(pos, catalog, probeMode);
                 const bool repeatsForbiddenCycle = child && pos.repeats_forbidden_cycle();
                 pos.undo_move(move);
                 if (!child) {
-                    if (probeMode != Mode::DTM) {
-                        bestMove = Move::none();
-                        break;
-                    }
-                    if (!curDirectProbed) {
-                        curDirectProbed = true;
-                        curDirect       = probe_with_catalog(pos, catalog);
-                    }
-                    if (!curDirect || curDirect->wdl == WDL::Draw || curDirect->distance == 0) {
+                    if (probeMode != Mode::DTM || !curDirect || curDirect->wdl == WDL::Draw
+                        || curDirect->distance == 0) {
                         bestMove = Move::none();
                         break;
                     }
@@ -849,10 +888,15 @@ struct Manager::Impl {
                 }
 
                 const ProbeValue rv{static_cast<WDL>(-int(child->wdl)), child->ruleLoop,
-                                     child->distance, repeatsForbiddenCycle};
+                                    child->distance, repeatsForbiddenCycle};
                 if (!best || better(rv, *best, probeMode)) {
-                    best     = rv;
-                    bestMove = move;
+                    best      = rv;
+                    bestChild = *child;
+                    bestMove  = move;
+
+                    if (canDtmEarlyExit && !repeatsForbiddenCycle
+                        && dtm_bellman_certified(*curDirect, rv))
+                        break;
                 }
             }
 
@@ -863,6 +907,16 @@ struct Manager::Impl {
             line.push_back(coordinate_move(bestMove));
             pos.do_move(bestMove);
             playedMoves.push_back(bestMove);
+
+            // Propagate the chosen child's DTM directly to the next ply so we
+            // don't re-probe `curDirect` on the next iteration.
+            if (probeMode == Mode::DTM && bestChild) {
+                curDirect       = *bestChild;
+                curDirectProbed = true;
+            } else {
+                curDirect.reset();
+                curDirectProbed = false;
+            }
 
             Value dummy = VALUE_NONE;
             if (pos.rule_judge(dummy, ply + 1) || MoveList<ALL>(pos).size() == 0)
@@ -1013,15 +1067,32 @@ Manager::begin_search(uint32_t probeBudget) const {
 }
 
 std::optional<ProbeResult> Manager::SearchProbeSession::probe(const Position& pos) {
-    ++stats_.attempts;
-
     // 1. Unified rule eligibility gate (rule60 == 0).
     if (!is_rule_eligible(pos)) {
+        ++stats_.attempts;
         ++stats_.ruleRejected;
         return std::nullopt;
     }
 
-    // 2. Fast material reject via Session Material L1 + FlatMaterialIndex.
+    // 2. When the probe budget is exhausted, still allow free lock-free
+    //    WdlPositionHash hits (single 64-byte cache-line lookup) without
+    //    spending any material lookup or decompression work.
+    if (probesLeft_ == 0) {
+        const uint64_t posKey = pos.key();
+        WDL            cachedWdl;
+        if (impl_->owner->wdlPosHash.find(posKey, impl_->epochSalt, cachedWdl)) {
+            ++stats_.attempts;
+            ++stats_.posHashHits;
+            ++stats_.hits;
+            return ProbeResult{cachedWdl, 0, 0};
+        }
+        ++stats_.budgetRejected;
+        return std::nullopt;
+    }
+
+    ++stats_.attempts;
+
+    // 3. Fast material reject via Session Material L1 + FlatMaterialIndex.
     //    CRITICAL: Material misses are FREE and must NOT decrement probesLeft_!
     const auto* binding = impl_->lookup_material(pos.cyclone_material_key());
     if (!binding) {
@@ -1029,7 +1100,7 @@ std::optional<ProbeResult> Manager::SearchProbeSession::probe(const Position& po
         return std::nullopt;
     }
 
-    // 3. Check 512KB lock-free WdlPositionHash (transposition shortcut:
+    // 4. Check lock-free 8-way WdlPositionHash (transposition shortcut:
     //    bypasses locate() + block cache + budget consumption on a hit!).
     const uint64_t posKey = pos.key();
     WDL            cachedWdl;
@@ -1039,11 +1110,7 @@ std::optional<ProbeResult> Manager::SearchProbeSession::probe(const Position& po
         return ProbeResult{cachedWdl, 0, 0};
     }
 
-    // 4. Deterministic per-search budget gate (only charged on actual locate).
-    if (probesLeft_ == 0) {
-        ++stats_.budgetRejected;
-        return std::nullopt;
-    }
+    // 5. Deterministic per-search budget gate (only charged on actual locate).
     --probesLeft_;
 
     // 5. Locate + L1/L2 block lookup + decode.
@@ -1086,9 +1153,11 @@ RootPartialResult Manager::probe_root_partial(
     return impl_->probe_root_partial(pos, searchMoves);
 }
 
-std::vector<std::string> Manager::probe_pv_wdl(Position& pos, int maxDepth,
-                                              const std::string& firstMove) const {
-    return impl_->probe_pv_wdl(pos, maxDepth, firstMove);
+std::vector<std::string> Manager::probe_pv_wdl(Position&                  pos,
+                                               int                        maxDepth,
+                                               const std::string&         firstMove,
+                                               std::optional<ProbeResult> firstChild) const {
+    return impl_->probe_pv_wdl(pos, maxDepth, firstMove, firstChild);
 }
 
 }  // namespace Stockfish::CycloneEgtb

@@ -381,15 +381,16 @@ void build_lookup(RankTables::GroupDesc& d) {
         if (c.canonical)
             ++d.canonicalCount;
 
-    std::map<uint64_t, uint16_t> rankOf;
-    for (uint16_t i = 0; i < combos.size(); ++i)
-        rankOf[combos[i].rawKey] = i;
-
+    // Two-pass dense lookup fill (no temporary std::map heap nodes).
+    // Pass 1 writes normal rank into low 16 bits; pass 2 packs mirror rank into
+    // high 16 bits while preserving low 16 bits intact for subsequent lookups.
     d.lookup.assign(d.rawSpaceSize, kInvalidLookup);
+    for (uint16_t i = 0; i < combos.size(); ++i)
+        d.lookup[combos[i].rawKey] = uint32_t(i);
     for (const auto& c : combos) {
-        const uint16_t normal = rankOf[c.rawKey];
-        const uint16_t mirror = rankOf[c.mirrorRawKey];
-        d.lookup[c.rawKey] = uint32_t(normal) | (uint32_t(mirror) << 16);
+        const uint32_t normal = d.lookup[c.rawKey] & 0xFFFFu;
+        const uint32_t mirror = d.lookup[c.mirrorRawKey] & 0xFFFFu;
+        d.lookup[c.rawKey]    = normal | (mirror << 16);
     }
 }
 

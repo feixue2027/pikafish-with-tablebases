@@ -28,6 +28,19 @@ void* sdk_alloc(ISzAllocPtr, size_t size) { return ::malloc(size); }
 void  sdk_free(ISzAllocPtr, void* address) { ::free(address); }
 const ISzAlloc sdkAlloc = {sdk_alloc, sdk_free};
 
+// Thread-local reusable LZMA probability table: avoids per-block heap
+// allocation/free of both the dictionary buffer and probability arrays, while
+// decoding directly into the caller's target block buffer (zero memcpy).
+struct ThreadLzmaDecoder {
+    CLzmaDec dec;
+    ThreadLzmaDecoder() { LzmaDec_Construct(&dec); }
+    ~ThreadLzmaDecoder() {
+        dec.dic        = nullptr;
+        dec.dicBufSize = 0;
+        LzmaDec_FreeProbs(&dec, &sdkAlloc);
+    }
+};
+
 }  // namespace
 
 bool decode_raw_lzma1(const uint8_t props[5],
@@ -35,23 +48,29 @@ bool decode_raw_lzma1(const uint8_t props[5],
                       size_t         sourceBytes,
                       uint8_t*       target,
                       size_t         targetBytes) {
-    CLzmaDec decoder;
-    LzmaDec_Construct(&decoder);
-
-    if (LzmaDec_Allocate(&decoder, props, 5, &sdkAlloc) != SZ_OK)
+    if (sourceBytes < RC_INIT_SIZE)
         return false;
 
+    thread_local ThreadLzmaDecoder tls;
+    CLzmaDec&                      decoder = tls.dec;
+
+    // Reuses tls.dec.probs whenever numProbs matches (common across all blocks).
+    if (LzmaDec_AllocateProbs(&decoder, props, 5, &sdkAlloc) != SZ_OK)
+        return false;
+
+    decoder.dic        = target;
+    decoder.dicBufSize = targetBytes;
     LzmaDec_Init(&decoder);
 
-    SizeT      srcLen = sourceBytes;
-    SizeT      dstLen = targetBytes;
-    ELzmaStatus status;
-    const SRes res = LzmaDec_DecodeToBuf(&decoder, target, &dstLen, source,
-                                         &srcLen, LZMA_FINISH_ANY, &status);
+    SizeT       srcLen = sourceBytes;
+    ELzmaStatus status = LZMA_STATUS_NOT_SPECIFIED;
+    const SRes  res    = LzmaDec_DecodeToDic(&decoder, targetBytes, source, &srcLen,
+                                             LZMA_FINISH_ANY, &status);
+    const SizeT outLen = decoder.dicPos;
+    decoder.dic        = nullptr;
+    decoder.dicBufSize = 0;
 
-    LzmaDec_Free(&decoder, &sdkAlloc);
-
-    return res == SZ_OK && dstLen == targetBytes;
+    return res == SZ_OK && outLen == targetBytes;
 }
 
 }  // namespace Stockfish::CycloneEgtb

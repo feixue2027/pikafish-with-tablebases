@@ -905,7 +905,7 @@ Value Search::Worker::search(
     if (!rootNode && !excludedMove && limits.wdl.internalProbe
         && limits.wdl.internalMode != int(CycloneEgtb::InternalMode::Off)
         && (!PvNode || limits.wdl.internalMode != int(CycloneEgtb::InternalMode::Cutoff))
-        && cycloneSession && cycloneSession->budget_available()
+        && cycloneSession
         && CycloneEgtb::is_rule_eligible(pos) && ss->ply >= limits.wdl.minPly
         && depth >= limits.wdl.probeDepth
         && popcount(pos.pieces()) <= limits.wdl.maxPieces)

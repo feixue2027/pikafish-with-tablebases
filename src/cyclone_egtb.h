@@ -232,9 +232,14 @@ class Manager {
     RootPartialResult probe_root_partial(Position&                       pos,
                                          const std::vector<std::string>& searchMoves) const;
 
-    // Walk a PV line up to `maxDepth` plies, starting with `firstMove` when supplied.
+    // Walk a PV line up to `maxDepth` plies, starting with `firstMove` when
+    // supplied (passing `firstChild` avoids re-probing ply 0 and seeds DTM
+    // Bellman early-exit on ply 1).
     std::vector<std::string>
-    probe_pv_wdl(Position& pos, int maxDepth, const std::string& firstMove = {}) const;
+    probe_pv_wdl(Position&                  pos,
+                 int                        maxDepth,
+                 const std::string&         firstMove  = {},
+                 std::optional<ProbeResult> firstChild = std::nullopt) const;
 
    private:
     struct Impl;

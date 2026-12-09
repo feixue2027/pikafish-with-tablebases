@@ -456,9 +456,14 @@ void Engine::go(Search::LimitsType& limits) {
                     std::string ponder;
                     std::string pv = best;
                     usize pvLength = 1;
-                    if (fastPvPlies > 0)
+                    if (fastPvPlies > 1)
                     {
-                        const auto pvLine = cycloneEgtb.probe_pv_wdl(pos, fastPvPlies, best);
+                        CycloneEgtb::ProbeResult firstChild{
+                          static_cast<CycloneEgtb::WDL>(-int(distanceResult->value.wdl)),
+                          distanceResult->value.ruleLoop,
+                          distanceResult->value.distance};
+                        const auto pvLine =
+                          cycloneEgtb.probe_pv_wdl(pos, fastPvPlies, best, firstChild);
                         if (pvLine.size() > 1)
                             ponder = pvLine[1];
                         for (usize i = 1; i < pvLine.size(); ++i)
