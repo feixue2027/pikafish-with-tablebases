@@ -20,9 +20,11 @@
 
 #include "full_threats.h"
 
+#include <algorithm>
 #include <array>
-#include <cstdint>
+#include <cassert>
 #include <utility>
+#include <vector>
 
 #include "../../attacks.h"
 #include "../../bitboard.h"
@@ -34,186 +36,313 @@
 
 namespace Stockfish::Eval::NNUE::Features {
 
-// Lookup array for indexing threats
-auto ThreatOffsets = []() {
-    MultiArray<u16, PIECE_NB, SQUARE_NB, SQUARE_NB, PIECE_NB> ThreatOffsets{};
-    // clang-format off
-    constexpr bool ValidPairs[PIECE_NB][PIECE_NB] = {
-      //    R   A   C   P   N   B   K   _   r   a   c   p   n   b   k
-      { 0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0}, // _
-      { 0,  1,  1,  1,  1,  1,  1,  1,  0,  1,  1,  1,  1,  1,  1,  0}, // R
-      { 0,  1,  1,  1,  0,  1,  0,  0,  0,  1,  0,  1,  1,  1,  0,  0}, // A
-      { 0,  1,  1,  1,  1,  1,  1,  1,  0,  1,  1,  1,  1,  1,  1,  0}, // C
-      { 0,  0,  0,  1,  1,  1,  1,  0,  0,  0,  1,  1,  1,  1,  1,  0}, // P
-      { 0,  1,  1,  1,  1,  1,  1,  1,  0,  1,  1,  1,  1,  1,  1,  0}, // N
-      { 0,  1,  0,  1,  1,  1,  1,  1,  0,  1,  0,  1,  1,  1,  0,  0}, // B
-      { 0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0}, // K
-      { 0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0}, // _
-      { 0,  1,  1,  1,  1,  1,  1,  0,  0,  1,  1,  1,  1,  1,  1,  1}, // r
-      { 0,  1,  0,  1,  1,  1,  0,  0,  0,  1,  1,  1,  0,  1,  0,  1}, // a
-      { 0,  1,  1,  1,  1,  1,  1,  0,  0,  1,  1,  1,  1,  1,  1,  1}, // c
-      { 0,  0,  1,  1,  1,  1,  1,  0,  0,  0,  0,  1,  1,  1,  1,  0}, // p
-      { 0,  1,  1,  1,  1,  1,  1,  0,  0,  1,  1,  1,  1,  1,  1,  1}, // n
-      { 0,  1,  0,  1,  1,  1,  0,  0,  0,  1,  0,  1,  1,  1,  1,  1}, // b
-      { 0,  0,  0,  1,  1,  1,  0,  0,  0,  0,  1,  1,  0,  1,  1,  0}, // k
+namespace {
+
+// The number of a row is the first one of its (attacker, from, attacked) triple plus four times the
+// number of smaller target squares that have rows. Orthogonal (R, C, P, K) and non-orthogonal
+// (N, A, B) targets are disjoint per (from, to), so all pieces share a single targets table.
+struct ThreatTables {
+    MultiArray<u8, SQUARE_NB, 128>  targets;  // Number of a target square
+    MultiArray<u64, SQUARE_NB, 256> rows;     // First row, counting and valid targets
+};
+
+// Part of the number of a target square: the row of the mirror image is the right one. This tells
+// the two sides of the middle file apart. And every second target has it, otherwise all rows for the
+// threats of a piece would be in the same quarter of a first level cache of 32 KB.
+constexpr u8 MirrorFlag = 64;
+
+constexpr u32 threat_view(Color perspective, bool mirror) {
+    return u32(perspective) | (u32(mirror) << 1);
+}
+
+Bitboard attacks_from(Piece pc, Square from) {
+    const PieceType pt = type_of(pc);
+    return pt == PAWN ? Attacks::attacks_bb(PAWN, from, color_of(pc))
+         : pt == CANNON
+           ? Attacks::sliding_attack<CANNON>(from, Attacks::unconstrained_attacks_bb(KING, from))
+           : Attacks::attacks_bb(pt, from);
+}
+
+// Some threats imply the existence of the corresponding ones in the opposite direction
+bool is_mutual(Piece attacker, Square from, Square to, Piece attacked) {
+    const PieceType pt    = type_of(attacker);
+    const bool      enemy = color_of(attacker) != color_of(attacked);
+    return pt == type_of(attacked) && pt != KNIGHT
+        && (pt != PAWN || (enemy ? file_of(from) == file_of(to) : rank_of(from) == rank_of(to)));
+}
+
+// Only one of two mutual threats counts: that of the white piece or, if both have the same color,
+// that of the piece nearer to the middle file
+bool counts(Piece attacker, Square from, Square to, Piece attacked) {
+    const auto order = [](Square s) {
+        return std::min(int(file_of(s)), FILE_I - file_of(s)) * SQUARE_NB + s;
     };
-    // clang-format on
+    return !is_mutual(attacker, from, to, attacked)
+        || (color_of(attacker) != color_of(attacked) ? color_of(attacker) == WHITE
+                                                     : order(from) > order(to));
+}
 
-    // Initialize threat offsets to be all Dimension
-    for (u8 i = 0; i < PIECE_NB; ++i)
-        for (u8 j = 0; j < SQUARE_NB; ++j)
-            for (u8 k = 0; k < SQUARE_NB; ++k)
-                for (u8 l = 0; l < PIECE_NB; ++l)
-                    ThreatOffsets[i][j][k][l] = FullThreats::Dimensions;
+const auto Threats = []() {
+    ThreatTables t{};
 
-    int cumulativeOffset = 0;
-    for (Piece attacker : K6H4::AllPieces)
+    for (Square from = SQ_A0; from <= SQ_I9; ++from)
     {
-        PieceType pt = type_of(attacker);
+        const Bitboard orth = attacks_from(W_ROOK, from);
+        const Bitboard diag = attacks_from(W_KNIGHT, from) | attacks_from(W_ADVISOR, from)
+                            | attacks_from(W_BISHOP, from);
+        assert(!(orth & diag));
 
-        for (Square from = SQ_A0; from <= SQ_I9; ++from)
-            if (K6H4::ValidBB[attacker] & from)
+        for (Bitboard targets : {orth, diag})
+        {
+            u8 count = 0;
+            while (targets)
             {
-                Bitboard attacks = Bitboard(0);
-                if (pt == PAWN)
-                    attacks = Attacks::attacks_bb(PAWN, from, color_of(attacker));
-                else if (pt == CANNON)
-                    attacks = Attacks::sliding_attack<CANNON>(
-                      from, Attacks::unconstrained_attacks_bb(KING, from));
+                const Square to     = pop_lsb(targets);
+                u8&          number = t.targets[from][to];
+
+                if (rank_of(from) > RANK_4)
+                    number = t.targets[flip_rank(from)][flip_rank(to)];
+                else if (file_of(from) > FILE_E)
+                    number = t.targets[flip_file(from)][flip_file(to)];
+                else if (file_of(from) == FILE_E && file_of(to) > FILE_E)
+                    number = t.targets[from][flip_file(to)] ^ MirrorFlag;
                 else
-                    attacks = Attacks::PseudoAttacks[pt][from];
-
-                for (Piece attacked : K6H4::AllPieces)
-                    if (ValidPairs[attacker][attacked])
-                    {
-                        Bitboard targets = attacks & K6H4::ValidBB[attacked];
-                        while (targets)
-                        {
-                            Square to = pop_lsb(targets);
-
-                            // Some threats imply the existence of the corresponding ones in the opposite
-                            // direction. We filter them here to ensure only one such threat is active.
-                            bool enemy     = color_of(attacker) != color_of(attacked);
-                            bool same_file = file_of(from) == file_of(to);
-                            bool same_rank = rank_of(from) == rank_of(to);
-                            bool semi_excluded =
-                              pt == type_of(attacked)
-                              && (pt != PAWN || (enemy && same_file) || (!enemy && same_rank))
-                              && pt != KNIGHT;
-                            if (!semi_excluded || from > to)
-                                ThreatOffsets[attacker][from][to][attacked] = cumulativeOffset++;
-                        }
-                    }
+                {
+                    number = count % 2 * MirrorFlag + count;
+                    ++count;
+                }
             }
+            assert(count < 24);
+        }
     }
 
-    return ThreatOffsets;
+    // The king of a perspective never stands on the right of its palace, that of the other side does
+    const auto valid_bb = [](Piece pc) {
+        return type_of(pc) == KING ? HalfBB[color_of(pc)] & Palace : K6H4::ValidBB[pc];
+    };
+
+    u64 count = 0;
+    for (Piece attacker : K6H4::AllPieces)
+        for (Square from = SQ_A0; from <= SQ_I9; ++from)
+            for (Piece attacked : K6H4::AllPieces)
+            {
+                Bitboard targets = 0;
+                if ((valid_bb(attacker) & from)
+                    && (FullThreats::ValidPairs[attacker][attacked]
+                        || FullThreats::ValidPairs[~attacker][~attacked]))
+                    targets = attacks_from(attacker, from) & valid_bb(attacked);
+
+                u64 valid = 0, counting = 0;
+                while (targets)
+                {
+                    const Square to  = pop_lsb(targets);
+                    const u64    bit = 1ULL << (t.targets[from][to] % MirrorFlag);
+                    valid |= bit;
+                    if (counts(attacker, from, to, attacked))
+                        counting |= bit;
+                }
+
+                u64 first = count;
+                if (color_of(attacker) == BLACK)
+                    first = t.rows[flip_rank(from)][(u32(~attacker) << 4) | u32(~attacked)] >> 48
+                          ^ threat_view(BLACK, false);
+                else if (file_of(from) > FILE_E)
+                    first = t.rows[flip_file(from)][(u32(attacker) << 4) | u32(attacked)] >> 48
+                          ^ threat_view(WHITE, true);
+                else
+                    count += 4 * popcount(valid);
+
+                t.rows[from][(u32(attacker) << 4) | u32(attacked)] =
+                  first << 48 | counting << 24 | valid;
+            }
+    assert(count == FullThreats::RowCount);
+
+    return t;
 }();
 
-// Index of a feature for a given king position and another piece on some square
-sf_always_inline IndexType FullThreats::make_index(
-  Color perspective, Piece attacker, Square from, Square to, Piece attacked, bool mirror) {
-    from = (Square) K6H4::IndexMap[mirror][perspective == BLACK][from];
-    to   = (Square) K6H4::IndexMap[mirror][perspective == BLACK][to];
+// Number of the row of a threat for White without mirror. Returns whether the threat counts and
+// is a feature for one of the perspectives at least.
+sf_always_inline bool row_number(const DirtyThreat& threat, u32& number) {
+    const u32 raw    = threat.raw();
+    const u32 from   = raw & 0xFF;
+    const u32 to     = (raw >> 8) & 0xFF;
+    const u32 pair   = (raw >> 16) & 0xFF;
+    const u32 target = Threats.targets[from][to];
+    const u64 rows   = Threats.rows[from][pair];
+    const u32 n      = target & 31;
 
-    if (perspective == BLACK)
-    {
-        attacker = ~attacker;
-        attacked = ~attacked;
-    }
-
-    return ThreatOffsets[attacker][from][to][attacked];
+    static_assert(MirrorFlag / 32 == threat_view(WHITE, true));
+    number = (u32(rows >> 48) + 4 * popcount(rows & ((1ULL << n) - 1))) ^ (target >> 5);
+    return (rows >> (24 + n)) & 1;
 }
 
-// Get a list of indices for active features in ascending order
-void FullThreats::append_active_indices(Color perspective, const Position& pos, IndexList& active) {
-    const Square ksq  = pos.king_square(perspective);
-    const Square oksq = pos.king_square(~perspective);
-    auto& [_, mirror] = K6H4::KingBuckets[ksq][oksq][K6H4::requires_mid_mirror(pos, perspective)];
-    Bitboard occupied = pos.pieces();
+}  // namespace
 
-    Bitboard bb = occupied;
-    while (bb)
+std::vector<u16> FullThreats::features_of_rows() {
+    std::vector<u16> features(RowCount, Dimensions);
+    u16              featureIdx = 0;
+
+    for (Piece attacker : K6H4::AllPieces)
+        for (Square from = SQ_A0; from <= SQ_I9; ++from)
+            for (Piece attacked : K6H4::AllPieces)
+            {
+                Bitboard targets = 0;
+                if (ValidPairs[attacker][attacked] && (K6H4::ValidBB[attacker] & from))
+                    targets = attacks_from(attacker, from) & K6H4::ValidBB[attacked];
+
+                while (targets)
+                {
+                    const Square to = pop_lsb(targets);
+                    if (from < to && is_mutual(attacker, from, to, attacked))
+                        continue;
+
+                    for (Color c : {WHITE, BLACK})
+                        for (bool mirror : {false, true})
+                        {
+                            // The threat that this view shows as the feature
+                            const auto&  square = K6H4::IndexMap[mirror][c];
+                            const Square s1 = Square(square[from]), s2 = Square(square[to]);
+                            const Piece  pc1 = c == WHITE ? attacker : ~attacker;
+                            const Piece  pc2 = c == WHITE ? attacked : ~attacked;
+
+                            u32        number;
+                            const bool ok = row_number(counts(pc1, s1, s2, pc2)
+                                                         ? DirtyThreat(pc1, pc2, s1, s2, true)
+                                                         : DirtyThreat(pc2, pc1, s2, s1, true),
+                                                       number);
+                            assert(ok);
+                            (void) ok;
+                            const u32 row = number ^ threat_view(c, mirror);
+                            assert(row < RowCount);
+                            assert(features[row] == Dimensions || features[row] == featureIdx);
+                            features[row] = featureIdx;
+                        }
+                    ++featureIdx;
+                }
+            }
+    assert(featureIdx == Dimensions);
+
+    return features;
+}
+
+void FullThreats::list_active_rows(Color                   perspective,
+                                   const Position&         pos,
+                                   const ThreatWeightType* weights,
+                                   RowLists&               lists) {
+    const bool mirror = K6H4::make_king_bucket(perspective, pos).second;
+    const u32  flip   = threat_view(perspective, mirror);
+
+#ifdef USE_AVX512ICL
+    const Bitboard occupied = pos.pieces();
+    const Bitboard beside   = shift(occupied, EAST) | shift(occupied, WEST);
+
+    Bitboard bb = occupied ^ pos.pieces(PAWN);
+    bb |= pos.pieces(WHITE, PAWN) & (shift(occupied, SOUTH) | (HalfBB[BLACK] & beside));
+    bb |= pos.pieces(BLACK, PAWN) & (shift(occupied, NORTH) | (HalfBB[WHITE] & beside));
+
+    do
     {
-        Square    from     = pop_lsb(bb);
-        Piece     attacker = pos.piece_on(from);
-        PieceType pt       = type_of(attacker);
-        Color     c        = color_of(attacker);
-        Bitboard  attacks  = (pt == PAWN ? Attacks::attacks_bb(PAWN, from, c)
-                                         : Attacks::attacks_bb(pt, from, occupied))
-                           & occupied;
+        DirtyThreats threats;
+        bb = pos.add_threats(bb, threats);
+        for (const auto& dirty : threats.list)
+        {
+            u32        number;
+            const bool valid = row_number(dirty, number);
+            lists.push(RowLists::row(weights, number ^ flip), true, valid);
+        }
+    } while (bb);
+#else
+    const Bitboard occupied = pos.pieces();
+    const i8**     added    = lists.added;
 
+    const auto emit_attacks = [&](Square from, Piece attacker, Bitboard attacks) {
+        if (!attacks)
+            return;
+        const u8*  targetRow = Threats.targets[from].data();
+        const u64* rowBase   = &Threats.rows[from][u32(attacker) << 4];
         while (attacks)
         {
-            Square    to       = pop_lsb(attacks);
-            Piece     attacked = pos.piece_on(to);
-            IndexType index    = make_index(perspective, attacker, from, to, attacked, mirror);
-
-            active.push_back_if_lt(index, Dimensions);
+            const Square to     = pop_lsb(attacks);
+            const u32    target = targetRow[to];
+            const u64    rows   = rowBase[pos.piece_on(to)];
+            const u32    n      = target & 31;
+            if ((rows >> (24 + n)) & 1)
+            {
+                const u32 number =
+                  (u32(rows >> 48) + 4 * popcount(rows & ((1ULL << n) - 1))) ^ (target >> 5);
+                *added++ = RowLists::row(weights, number ^ flip);
+            }
         }
+    };
+
+    for (Bitboard b = pos.pieces(ROOK); b;)
+    {
+        const Square from = pop_lsb(b);
+        emit_attacks(from, pos.piece_on(from),
+                     Attacks::SliderMagics[from].attack_bb<ROOK>(from, occupied) & occupied);
     }
+    for (Bitboard b = pos.pieces(CANNON); b;)
+    {
+        const Square from = pop_lsb(b);
+        emit_attacks(from, pos.piece_on(from),
+                     Attacks::SliderMagics[from].attack_bb<CANNON>(from, occupied) & occupied);
+    }
+    for (Bitboard b = pos.pieces(KNIGHT); b;)
+    {
+        const Square from = pop_lsb(b);
+        emit_attacks(from, pos.piece_on(from),
+                     Attacks::magic(from, KNIGHT).attack_bb(occupied) & occupied);
+    }
+    for (Bitboard b = pos.pieces(BISHOP); b;)
+    {
+        const Square from = pop_lsb(b);
+        emit_attacks(from, pos.piece_on(from),
+                     Attacks::magic(from, BISHOP).attack_bb(occupied) & occupied);
+    }
+    for (Bitboard b = pos.pieces(ADVISOR); b;)
+    {
+        const Square from = pop_lsb(b);
+        emit_attacks(from, pos.piece_on(from), Attacks::PseudoAttacks[ADVISOR][from] & occupied);
+    }
+    for (Bitboard b = pos.pieces(KING); b;)
+    {
+        const Square from = pop_lsb(b);
+        emit_attacks(from, pos.piece_on(from), Attacks::PseudoAttacks[KING][from] & occupied);
+    }
+
+    const Bitboard beside = shift(occupied, EAST) | shift(occupied, WEST);
+    for (Bitboard b = pos.pieces(WHITE, PAWN) & (shift(occupied, SOUTH) | (HalfBB[BLACK] & beside));
+         b;)
+    {
+        const Square from = pop_lsb(b);
+        emit_attacks(from, W_PAWN, Attacks::PseudoAttacks[NO_PIECE_TYPE][from] & occupied);
+    }
+    for (Bitboard b = pos.pieces(BLACK, PAWN) & (shift(occupied, NORTH) | (HalfBB[WHITE] & beside));
+         b;)
+    {
+        const Square from = pop_lsb(b);
+        emit_attacks(from, B_PAWN, Attacks::PseudoAttacks[PAWN][from] & occupied);
+    }
+
+    lists.added = added;
+#endif
 }
 
-// Get a list of indices for recently changed features
-void FullThreats::append_changed_indices(Color                   perspective,
-                                         bool                    mirror,
-                                         const DiffType&         diff,
-                                         IndexList&              removed,
-                                         IndexList&              added,
-                                         const ThreatWeightType* prefetchBase,
-                                         IndexType               prefetchStride) {
-    for (const auto& dirty : diff.list)
-    {
-        auto attacker = dirty.pc();
-        auto attacked = dirty.threatened_pc();
-        auto from     = dirty.pc_sq();
-        auto to       = dirty.threatened_sq();
-        auto add      = dirty.add();
-
-        auto&     insert = add ? added : removed;
-        IndexType index  = make_index(perspective, attacker, from, to, attacked, mirror);
-
-        if (prefetchBase)
-            prefetch<PrefetchRw::READ, PrefetchLoc::LOW>(reinterpret_cast<const void*>(
-              reinterpret_cast<uintptr_t>(prefetchBase) + uintptr_t(index) * prefetchStride));
-        insert.push_back_if_lt(index, Dimensions);
-    }
-}
-
-void FullThreats::append_changed_indices_both(bool                    white_mirror,
-                                              bool                    black_mirror,
-                                              const DiffType&         diff,
-                                              IndexList&              white_removed,
-                                              IndexList&              white_added,
-                                              IndexList&              black_removed,
-                                              IndexList&              black_added,
-                                              const ThreatWeightType* prefetchBase,
-                                              IndexType               prefetchStride) {
+// No branches but the loop itself: what is listed where is a surprise
+void FullThreats::list_changed_rows(Color                   perspective,
+                                    bool                    mirror,
+                                    const DiffType&         diff,
+                                    const ThreatWeightType* weights,
+                                    RowLists&               lists,
+                                    bool                    takeBack) {
+    const u32 flip = threat_view(perspective, mirror);
 
     for (const auto& dirty : diff.list)
     {
-        const Piece  attacker = dirty.pc();
-        const Piece  attacked = dirty.threatened_pc();
-        const Square from     = dirty.pc_sq();
-        const Square to       = dirty.threatened_sq();
-        const bool   add      = dirty.add();
+        u32        number;
+        const bool valid = row_number(dirty, number);
 
-        auto& white_insert = add ? white_added : white_removed;
-        auto& black_insert = add ? black_added : black_removed;
-
-        const IndexType white_index = make_index(WHITE, attacker, from, to, attacked, white_mirror);
-        const IndexType black_index = make_index(BLACK, attacker, from, to, attacked, black_mirror);
-
-        if (prefetchBase)
-        {
-            prefetch<PrefetchRw::READ, PrefetchLoc::LOW>(reinterpret_cast<const void*>(
-              reinterpret_cast<uintptr_t>(prefetchBase) + uintptr_t(white_index) * prefetchStride));
-            prefetch<PrefetchRw::READ, PrefetchLoc::LOW>(reinterpret_cast<const void*>(
-              reinterpret_cast<uintptr_t>(prefetchBase) + uintptr_t(black_index) * prefetchStride));
-        }
-
-        white_insert.push_back_if_lt(white_index, Dimensions);
-        black_insert.push_back_if_lt(black_index, Dimensions);
+        lists.push(RowLists::fetched_row(weights, number ^ flip), dirty.add() != takeBack, valid);
     }
 }
 

@@ -166,13 +166,13 @@ constexpr bool is_valid(Value value) { return value != VALUE_NONE; }
 // Score::Score() still distinguishes TB from mate by checking is_tb_win/loss
 // FIRST (docs 19.19): TB displays as capped cp, mate as "mate N".
 constexpr bool is_win(Value value) {
-    assert(is_valid(value));
+    assert(is_valid(value) && value != VALUE_INFINITE);
     return value >= VALUE_TB_WIN_IN_MAX_PLY;
 }
 
 constexpr bool is_loss(Value value) {
-    assert(is_valid(value));
-    return value <= VALUE_TB_LOSS_IN_MAX_PLY;
+    assert(is_valid(value) && value != VALUE_INFINITE);
+    return value != -VALUE_INFINITE && value <= VALUE_TB_LOSS_IN_MAX_PLY;
 }
 
 constexpr bool is_decisive(Value value) { return is_win(value) || is_loss(value); }
@@ -325,28 +325,39 @@ struct DirtyPiece {
 
 // Keep track of what threats change on the board (used by NNUE)
 struct DirtyThreat {
+    static constexpr int PcSqOffset         = 0;
+    static constexpr int ThreatenedSqOffset = 8;
+    static constexpr int ThreatenedPcOffset = 16;
+    static constexpr int PcOffset           = 20;
+    static constexpr int AddOffset          = 31;
+
     DirtyThreat() { /* don't initialize data */ }
     DirtyThreat(Piece pc, Piece threatened_pc, Square pc_sq, Square threatened_sq, bool add) :
-        data((u32(add) << 31) | (pc << 20) | (threatened_pc << 16) | (threatened_sq << 8)
-             | (pc_sq)) {}
+        data((u32(add) << AddOffset) | (u32(pc) << PcOffset)
+             | (u32(threatened_pc) << ThreatenedPcOffset)
+             | (u32(threatened_sq) << ThreatenedSqOffset) | (u32(pc_sq) << PcSqOffset)) {}
 
-    Piece  pc() const { return static_cast<Piece>(data >> 20 & 0xf); }
-    Piece  threatened_pc() const { return static_cast<Piece>(data >> 16 & 0xf); }
-    Square threatened_sq() const { return static_cast<Square>(data >> 8 & 0xff); }
-    Square pc_sq() const { return static_cast<Square>(data & 0xff); }
-    bool   add() const { return data >> 31; }
+    Piece  pc() const { return static_cast<Piece>(data >> PcOffset & 0xf); }
+    Piece  threatened_pc() const { return static_cast<Piece>(data >> ThreatenedPcOffset & 0xf); }
+    Square threatened_sq() const { return static_cast<Square>(data >> ThreatenedSqOffset & 0xff); }
+    Square pc_sq() const { return static_cast<Square>(data >> PcSqOffset & 0xff); }
+    bool   add() const { return data >> AddOffset; }
+    u32    raw() const { return data; }
 
    private:
     u32 data;
 };
 
-using DirtyThreatList = ValueList<DirtyThreat, 64>;
+// Extra 16 entries accommodate unmasked 512-bit vector stores near the end of the list.
+constexpr usize DirtyThreatCapacity = 96;
+using DirtyThreatList               = ValueList<DirtyThreat, DirtyThreatCapacity>;
 
 struct DirtyThreats {
     DirtyThreatList list;
 };
 
 struct Dirties {
+    Key          key;  // of the position after the move
     DirtyPiece   dirtyPiece;
     DirtyThreats dirtyThreats;
 };

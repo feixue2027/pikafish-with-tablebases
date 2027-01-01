@@ -210,6 +210,7 @@ class ValueList {
    public:
     usize size() const { return size_; }
     int   ssize() const { return int(size_); }
+    void  clear() { size_ = 0; }
     void  push_back(const T& value) {
         assert(size_ < MaxSize);
         values_[size_++] = value;
@@ -218,11 +219,23 @@ class ValueList {
     void push_back_if_lt(const T& value, const T& max) {
         assert(size_ < MaxSize);
         values_[size_] = value;
-        size_ += (value < max);
+        size_ += value < max;
     }
     const T* begin() const { return values_; }
     const T* end() const { return values_ + size_; }
     const T& operator[](int index) const { return values_[index]; }
+
+    T* make_space(usize count) {
+        T* result = &values_[size_];
+        size_ += count;
+        assert(size_ <= MaxSize);
+        return result;
+    }
+    void append(const T* first, const T* last) {
+        assert(usize(last - first) <= MaxSize - size_);
+        std::copy(first, last, values_ + size_);
+        size_ += last - first;
+    }
 
    private:
     T     values_[MaxSize];
@@ -438,13 +451,6 @@ class PRNG {
     T rand() {
         return T(rand64());
     }
-
-    // Special generator used to fast init magic numbers.
-    // Output values only have 1/8th of their bits set on average.
-    template<typename T>
-    T sparse_rand() {
-        return T(rand64() & rand64() & rand64());
-    }
 };
 
 inline usize mul_hi64(u64 a, usize b) {
@@ -528,11 +534,14 @@ void move_to_front(std::vector<T>& vec, Predicate pred) {
 
 #if defined(__GNUC__)
     #define sf_always_inline inline __attribute__((always_inline))
+    #define sf_never_inline __attribute__((noinline))
 #elif defined(_MSC_VER)
     #define sf_always_inline __forceinline
+    #define sf_never_inline __declspec(noinline)
 #else
     // plain inline for other compilers
     #define sf_always_inline inline
+    #define sf_never_inline
 #endif
 
 #if defined(__clang__)

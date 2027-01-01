@@ -22,8 +22,6 @@
 #include <functional>
 #include <iostream>
 #include <memory>
-#include <optional>
-#include <string>
 #include <string_view>
 #include <filesystem>
 
@@ -59,9 +57,11 @@ class Network {
     void load(const std::filesystem::path& rootDirectory,
               std::filesystem::path        evalfilePath,
               EvalFile&                    evalFile);
-    bool save(const EvalFile& evalFile, const std::optional<std::filesystem::path>& filename) const;
 
     usize get_content_hash() const;
+
+    // Differs between builds that store the same parameters differently
+    static usize get_layout_hash();
 
     Value evaluate(const Position&    pos,
                    AccumulatorStack&  accumulatorStack,
@@ -79,16 +79,11 @@ class Network {
     void load_external(const std::filesystem::path&, const std::filesystem::path&, EvalFile&);
 
    private:
-    void initialize();
+    bool load(std::istream&);
 
-    bool                       save(std::ostream&, const std::string&) const;
-    std::optional<std::string> load(std::istream&);
+    bool read_header(std::istream&, u32*) const;
 
-    bool read_header(std::istream&, u32*, std::string*) const;
-    bool write_header(std::ostream&, u32, const std::string&) const;
-
-    bool read_parameters(std::istream&, std::string&);
-    bool write_parameters(std::ostream&, const std::string&) const;
+    bool read_parameters(std::istream&);
 
     int layer_stack(const Position& pos) const;
 
